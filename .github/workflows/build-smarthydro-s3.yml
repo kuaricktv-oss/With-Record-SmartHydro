@@ -224,7 +224,7 @@ jobs:
 
           cat << 'EOF' > ./release_bins/README_FLASH_GUIDE.txt
           SmartHydro PRO v11.1 S3 (ESP32-S3-N16R8) - Flashing Guide
-          ==========================================================
+          ===========================================================
 
           1) FIRST-TIME FLASH gamit ang esp32_flash app (USB-OTG / PC):
              - File:    SmartHydro_S3_N16R8_MERGED_0x0.bin
