@@ -1,7 +1,7 @@
 // ===================== START OF PART 1 OF 7 =====================
 /*
 ============================================================================
-SmartHydro PRO v11.3 S3 - COMMERCIAL HARDWARE-SAFE + CLOUD RECORDS EDITION (ESP32-S3-N16R8)
+SmartHydro PRO v11.3.1 S3 - COMMERCIAL HARDWARE-SAFE + CLOUD RECORDS EDITION (ESP32-S3-N16R8)
 Updated Build: Editable Fan Temp (29C->27C) + Dry Humidity Mist (35%->55%)
                + Digital Climate Gauges + Animated Web UI + Anti-Drop 24/7 AP + Offline Voice MP3
                + Hardware-Locked Offline License Key System
@@ -10,6 +10,7 @@ Updated Build: Editable Fan Temp (29C->27C) + Dry Humidity Mist (35%->55%)
                + 13 Real Animated SVG Switch Icons (Zero-Flicker Steady UI)
                + Hardware-Safe v11.2.0: 10-Min Manual Valve Coil Cutoff + Optional GPIO 4 NC Float Switch
                + Cloud Records v11.3.0: Firebase Daily/Weekly/Monthly Rollups, Point Logs & Activity Timeline
+               + Hardening & Local Records v11.3.1: Offline-First Rollups, Async /api/history Proxy, Local Records Tab
 ============================================================================
 */
 
@@ -372,6 +373,7 @@ CropBatch batches[MAX_BATCHES];
 #define DAILY_ROLLUP_MAGIC   0x53484431UL
 struct CloudEventItem {
   uint32_t ts;
+  uint32_t seqId;
   char cat[12];
   char sev[8];
   char msg[96];
@@ -382,6 +384,7 @@ struct CloudEventItem {
 };
 CloudEventItem cloudEvtQueue[CLOUD_EVT_QUEUE_SIZE];
 int cloudEvtHead = 0, cloudEvtTail = 0, cloudEvtCount = 0;
+uint32_t cloudEvtNextSeqId = 1;
 CloudEventItem recentEvts[12];
 int recentEvtHead = 0, recentEvtCount = 0;
 uint16_t cloudEvtSeq = 0;
@@ -402,18 +405,47 @@ struct DailyRollup {
   uint16_t dEc, dPhU, dPhD, tests, lowW;
   uint32_t upd;
 };
+struct PendingCloudPoint {
+  bool valid;
+  uint32_t ts;
+  char dateKey[12];
+  char src; // 'T' = Auto Test, 'P' = Periodic
+  float ph, ec, t, h;
+  int16_t aqi;
+  bool phEcValid, climValid;
+};
 DailyRollup todayRollup;
 DailyRollup prevUnsentRollup;
+PendingCloudPoint pendingCloudPt = {false, 0, "", 'P', 0, 0, 0, 0, 0, false, false};
 volatile bool hasPrevUnsentRollup = false;
 int cloudLogIntervalMin = 15; // NVS "cLogMin" (0=Tests/Events Only, 5..120)
 volatile bool cloudDailyDirty = false;
 volatile bool pendingCloudTestLog = false;
 volatile bool pendingSaveRollup = false;
-unsigned long lastCloudLogMs = 0;
+volatile uint32_t rollupRev = 0;
+volatile bool rollupLoadedFromNvs = false;
+bool hasTakenLocalRollup = false;
+unsigned long lastLocalRollupMs = 0;
 unsigned long lastRollupNvsSaveMs = 0;
 unsigned long lastCloudHistSyncTs = 0;
 String lastSyncedMonthKey = "";
 String cloudHydratedDateKey = "";
+String lastHistBasePath = "";       // Core 0 only: detects deviceId/FIREBASE_URL changes
+String lastHistErr = "";            // Protected by stateMutex
+
+// Async Core 1 <-> Core 0 Firebase history proxy (for Local UI Records tab)
+#define HIST_PROXY_MAX_BYTES 49152UL
+TaskHandle_t cloudTaskHandle = NULL;
+String histReqKey = "";
+String histReqRelPath = "";
+volatile bool histReqPending = false;
+unsigned long histReqSetMs = 0;
+String histCacheKey = "";
+String histCacheJson = "";
+String histCacheErr = "";
+int histCacheHttp = 0;
+unsigned long histCacheMs = 0;
+bool histCacheValid = false;
 
 // ===================== 4. FUNCTION PROTOTYPES ==========================
 void safeWdtReset();
@@ -495,16 +527,26 @@ void processPendingCloudActions();
 void checkTelegramMessages();
 bool ensureFirebaseAuth();
 void syncWithCloud();
+int httpReadBodyBounded(HTTPClient &http, String &out, size_t maxBytes);
+int httpGetBounded(HTTPClient &http, const String &url, String &out, size_t maxBytes);
+bool isValidMonthKey(const char* s);
+bool isValidDateKey(const char* s);
+bool isDailyRollupSane(const DailyRollup &r);
+void setLastHistErrSafe(const String &err);
+void invalidateHistProxyCacheLocked();
+void clearSimSensorState();
 void formatManilaDateKeys(unsigned long unixSec, char* monthBuf, size_t mSz, char* dateBuf, size_t dSz);
 void resetDailyRollupStruct(DailyRollup &r, const char* dateKey);
 void ensureRollupDateLocked(const char* dateKey);
 void loadDailyRollup();
 void saveDailyRollup();
 void recordDailySampleLocked(unsigned long nowSec, float ph, float ec, float t, float h, int aqi, bool phEcValid, bool climValid);
+void tickDailyRollupSampler();
 void queueCloudEvent(const char* cat, const char* sev, const String &msg, bool incDEc = false, bool incDPhU = false, bool incDPhD = false, bool incTest = false, bool incLowW = false);
 String buildDailyRollupJson(const DailyRollup &r);
 String buildTodayStatusFields();
 void flushCloudHistory(const String &baseDevPath, const String &authQ);
+void serviceHistoryProxyRequest();
 void checkBatchMilestones();
 void loadSettings();
 bool saveSettings();
@@ -1488,13 +1530,16 @@ String escapeJson(const String &s) {
 float extractJsonFloat(const String &src, const char* key, float defVal) {
   int p = src.indexOf(key);
   if (p == -1) return defVal;
-  int idx = p + strlen(key);
-  while (idx < (int)src.length() && (src[idx] == ' ' || src[idx] == '\t' || src[idx] == '\r' || src[idx] == '\n' || src[idx] == '"')) idx++;
-  if (idx >= (int)src.length()) return defVal;
-  char c = src[idx];
+  int idx = p + (int)strlen(key);
+  const char* cs = src.c_str();
+  int len = (int)src.length();
+  while (idx < len && (cs[idx] == ' ' || cs[idx] == '\t' || cs[idx] == '\r' || cs[idx] == '\n' || cs[idx] == '"')) idx++;
+  if (idx >= len) return defVal;
+  char c = cs[idx];
   if (!isdigit((unsigned char)c) && c != '-' && c != '+' && c != '.') return defVal;
-  float parsed = src.substring(idx).toFloat();
-  return (isnan(parsed) || isinf(parsed)) ? defVal : parsed;
+  char* endPtr = nullptr;
+  float parsed = strtof(cs + idx, &endPtr);
+  return (endPtr == cs + idx || !isfinite(parsed)) ? defVal : parsed;
 }
 
 unsigned long extractJsonULong(const String &src, const char* key, unsigned long defVal) {
@@ -1604,6 +1649,7 @@ void sendTelegramAlertNow(String message) {
 
   if (tokenCopy.length() > 10 && chatCopy.length() > 3) {
     HTTPClient https;
+    https.setReuse(false);
     https.setConnectTimeout(2500);
     https.setTimeout(3000);
     String url = "https://api.telegram.org/bot" + tokenCopy + "/sendMessage";
@@ -1949,7 +1995,7 @@ String generateAIStatusReport() {
   int issues = 0;
   const char* rtcStatStr = rtcConnected ? (rtcBatteryLost ? "BAT_LOW" : "OK") : "OFF";
 
-  r = "🌱 SmartHydro PRO v11.1 S3 [" + devCopy + "] — AI REPORT\n";
+  r = "🌱 SmartHydro PRO v11.3 S3 [" + devCopy + "] — AI REPORT\n";
   r += "🕒 Time (Manila): " + getManilaTimeStr(false) + " [" + clkSrcCopy + "]\n";
   r += "⏱️ Uptime: " + String(upHr) + "h " + String(upMin) + "m | Status: 🤖 " + stCopy + "\n";
   r += "🔌 HW: ADS1=" + String(ads1Connected ? "OK" : "OFF") + " | ADS2=" + String(ads2Connected ? "OK" : "OFF") + " | LCD=" + String(lcdConnected ? "OK" : "OFF") + " | RTC=" + String(rtcStatStr) + "\n\n";
@@ -2026,12 +2072,13 @@ void checkTelegramMessages() {
   if (tokenCopy.length() <= 10 || chatCopy.length() <= 3) return;
 
   HTTPClient https;
+  https.setReuse(false);
   https.setConnectTimeout(2500);
   https.setTimeout(3000);
   String url = "https://api.telegram.org/bot" + tokenCopy + "/getUpdates?offset=" + String(lastUpdateId + 1) + "&limit=1";
   if (https.begin(url)) {
-    if (https.GET() == 200) {
-      String payload = https.getString();
+    String payload;
+    if (https.GET() == 200 && httpReadBodyBounded(https, payload, 24576UL) == HTTP_CODE_OK) {
       unsigned long parsedUid = extractJsonULong(payload, "\"update_id\":", 0);
       if (parsedUid > 0) {
         long newUid = (long)parsedUid;
@@ -2096,7 +2143,7 @@ void checkTelegramMessages() {
               if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) { cloudPumpCmd = "stop"; pendingCloudPump = true; xSemaphoreGive(stateMutex); }
               sendTelegramAlertNow("[" + devCopy + "] 🛑 Emergency Stop queued!");
             } else {
-              sendTelegramAlertNow("🤖 SmartHydro v11.1 S3 [" + devCopy + "] Commands:\n/status, /crops, /respump, /valve, /testnow, /nuta, /mist, /mixer, /fan, /voice, /stop");
+              sendTelegramAlertNow("🤖 SmartHydro v11.3 S3 [" + devCopy + "] Commands:\n/status, /crops, /respump, /valve, /testnow, /nuta, /mist, /mixer, /fan, /voice, /stop");
             }
             return;
           }
@@ -2137,6 +2184,7 @@ bool ensureFirebaseAuth() {
   }
 
   HTTPClient authHttp;
+  authHttp.setReuse(false);
   authHttp.setConnectTimeout(2500);
   authHttp.setTimeout(3500);
   String authUrl = "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=" + urlEncode(apiKeyCopy);
@@ -2144,8 +2192,8 @@ bool ensureFirebaseAuth() {
     authHttp.addHeader("Content-Type", "application/json");
     String body = "{\"email\":\"" + escapeJson(emailCopy) + "\",\"password\":\"" + escapeJson(passCopy) + "\",\"returnSecureToken\":true}";
     int code = authHttp.POST(body);
-    if (code == 200) {
-      String resp = authHttp.getString();
+    String resp;
+    if (code == 200 && httpReadBodyBounded(authHttp, resp, 8192UL) == HTTP_CODE_OK) {
       String tok = extractJsonString(resp, "\"idToken\":");
       if (tok.length() > 50) {
         fbIdToken = tok;
@@ -2157,17 +2205,162 @@ bool ensureFirebaseAuth() {
     authHttp.end();
   }
   fbIdToken = "";
+  fbTokenTime = 0;
   return false;
 }
 
-// ===================== 5C. CLOUD HISTORICAL LOGGER (MANILA UTC+8 ROLLUPS & EVENTS) =====================
+// ===================== 5C. BOUNDED HTTP & CLOUD HISTORICAL LOGGER (v11.3.1 — MANILA UTC+8) =====================
+// Chunked-encoding-safe bounded Stream sink for HTTPClient::writeToStream() (prevents OOM on large payloads)
+class BoundedStringStream : public Stream {
+public:
+  String &buf;
+  size_t limit;
+  bool overflow;
+  bool oom;
+  BoundedStringStream(String &b, size_t maxB) : buf(b), limit(maxB), overflow(false), oom(false) {}
+  size_t write(uint8_t c) override {
+    if (overflow || oom) return 0;
+    if (otaInProgress || voiceUploading || ESP.getFreeHeap() < 28672UL) { oom = true; return 0; }
+    if (buf.length() + 1 > limit) { overflow = true; return 0; }
+    if (!buf.concat((char)(c == 0 ? ' ' : c))) { oom = true; return 0; }
+    return 1;
+  }
+  size_t write(const uint8_t *data, size_t size) override {
+    if (size == 0) return 0;
+    if (overflow || oom || !data) return 0;
+    if (otaInProgress || voiceUploading || ESP.getFreeHeap() < 28672UL) { oom = true; return 0; }
+    if (buf.length() + size > limit) { overflow = true; return 0; }
+    char chunk[257];
+    size_t off = 0;
+    while (off < size) {
+      size_t n = min((size_t)256, size - off);
+      memcpy(chunk, data + off, n);
+      for (size_t i = 0; i < n; i++) if (chunk[i] == '\0') chunk[i] = ' ';
+      chunk[n] = '\0';
+      if (!buf.concat(chunk)) { oom = true; return 0; }
+      off += n;
+    }
+    return size;
+  }
+  int available() override { return 0; }
+  int read() override { return -1; }
+  int peek() override { return -1; }
+};
+
+int httpReadBodyBounded(HTTPClient &http, String &out, size_t maxBytes) {
+  out = "";
+  int contentLen = http.getSize(); // -1 when Transfer-Encoding: chunked
+  if (contentLen > 0 && (size_t)contentLen > maxBytes) return -413;
+  size_t reserveSz = (contentLen > 0) ? (size_t)contentLen : min(maxBytes, (size_t)2048);
+  if (ESP.getFreeHeap() < reserveSz + 32768UL) return -507;
+  if (reserveSz > 0 && !out.reserve(reserveSz + 1)) return -507;
+  BoundedStringStream sink(out, maxBytes);
+  int written = http.writeToStream(&sink);
+  if (sink.overflow) { out = ""; return -413; }
+  if (sink.oom) { out = ""; return -507; }
+  if (otaInProgress || voiceUploading) { out = ""; return -503; }
+  if (written < 0) { out = ""; return written; }
+  return HTTP_CODE_OK;
+}
+
+int httpGetBounded(HTTPClient &http, const String &url, String &out, size_t maxBytes) {
+  out = "";
+  http.setReuse(false);
+  if (!http.begin(url)) return -1;
+  int code = http.GET();
+  if (code == HTTP_CODE_OK) {
+    int rc = httpReadBodyBounded(http, out, maxBytes);
+    http.end();
+    return rc;
+  }
+  http.end();
+  return code;
+}
+
+bool isValidMonthKey(const char* s) {
+  if (!s || strlen(s) != 7 || s[4] != '-') return false;
+  for (int i = 0; i < 7; i++) {
+    if (i == 4) continue;
+    if (!isdigit((unsigned char)s[i])) return false;
+  }
+  int yr = (s[0] - '0') * 1000 + (s[1] - '0') * 100 + (s[2] - '0') * 10 + (s[3] - '0');
+  int mo = (s[5] - '0') * 10 + (s[6] - '0');
+  return (yr >= 2020 && yr <= 2099 && mo >= 1 && mo <= 12);
+}
+
+bool isValidDateKey(const char* s) {
+  if (!s || strlen(s) != 10 || s[4] != '-' || s[7] != '-') return false;
+  for (int i = 0; i < 10; i++) {
+    if (i == 4 || i == 7) continue;
+    if (!isdigit((unsigned char)s[i])) return false;
+  }
+  int yr = (s[0] - '0') * 1000 + (s[1] - '0') * 100 + (s[2] - '0') * 10 + (s[3] - '0');
+  int mo = (s[5] - '0') * 10 + (s[6] - '0');
+  int dy = (s[8] - '0') * 10 + (s[9] - '0');
+  if (yr < 2020 || yr > 2099 || mo < 1 || mo > 12 || dy < 1) return false;
+  static const uint8_t mdays[12] = {31,28,31,30,31,30,31,31,30,31,30,31};
+  int maxD = mdays[mo - 1];
+  if (mo == 2 && ((yr % 4 == 0 && yr % 100 != 0) || (yr % 400 == 0))) maxD = 29;
+  return (dy <= maxD);
+}
+
+bool isDailyRollupSane(const DailyRollup &r) {
+  if (r.magic != DAILY_ROLLUP_MAGIC) return false;
+  if (r.dateKey[sizeof(r.dateKey) - 1] != '\0') return false;
+  if (!isValidDateKey(r.dateKey)) return false;
+  if (r.n > 60000 || r.phN > r.n || r.ecN > r.n || r.cN > r.n || r.okN > r.n) return false;
+  if (!isfinite(r.phSum) || !isfinite(r.phMin) || !isfinite(r.phMax)) return false;
+  if (!isfinite(r.ecSum) || !isfinite(r.ecMin) || !isfinite(r.ecMax)) return false;
+  if (!isfinite(r.tSum)  || !isfinite(r.tMin)  || !isfinite(r.tMax))  return false;
+  if (!isfinite(r.hSum)  || !isfinite(r.hMin)  || !isfinite(r.hMax))  return false;
+  if (r.phSum < 0.0f || r.ecSum < 0.0f || r.hSum < 0.0f) return false;
+  if (r.phN > 0 && (r.phMin <= 0.0f || r.phMax >= 15.0f || r.phMin > r.phMax)) return false;
+  if (r.ecN > 0 && (r.ecMin < 0.0f  || r.ecMax >= 25.0f || r.ecMin > r.ecMax)) return false;
+  if (r.cN > 0  && (r.tMin < -30.0f || r.tMax > 85.0f   || r.tMin > r.tMax || r.hMin < 0.0f || r.hMax > 100.0f || r.hMin > r.hMax)) return false;
+  return true;
+}
+
+void setLastHistErrSafe(const String &err) {
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(30)) == pdTRUE) {
+    lastHistErr = err;
+    xSemaphoreGive(stateMutex);
+  }
+}
+
+void invalidateHistProxyCacheLocked() {
+  histCacheKey = "";
+  histCacheJson = "";
+  histCacheErr = "";
+  histCacheHttp = 0;
+  histCacheValid = false;
+  histCacheMs = 0;
+}
+
+void clearSimSensorState() {
+  pendingCloudTestLog = false;
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    pendingCloudPt.valid = false;
+    xSemaphoreGive(stateMutex);
+  }
+  ads1Connected = false;
+  ads2Connected = false;
+  climateConnected = false;
+  ads1MissCount = 0;
+  ads2MissCount = 0;
+  hasValidValveReading = false;
+  currentPH = 0.0f;
+  currentEC = 0.0f;
+  currentTemp = 0.0f;
+  currentHum = 0.0f;
+}
+
 void formatManilaDateKeys(unsigned long unixSec, char* monthBuf, size_t mSz, char* dateBuf, size_t dSz) {
   time_t raw = (time_t)((int64_t)unixSec + PH_TZ_OFFSET_SEC);
   struct tm ti;
   gmtime_r(&raw, &ti);
-  int yr = ti.tm_year + 1900;
-  int mo = ti.tm_mon + 1;
-  int dy = ti.tm_mday;
+  int yr = constrain(ti.tm_year + 1900, 0, 9999);
+  int mo = constrain(ti.tm_mon + 1, 1, 12);
+  int dy = constrain(ti.tm_mday, 1, 31);
   if (monthBuf && mSz > 0) snprintf(monthBuf, mSz, "%04d-%02d", yr, mo);
   if (dateBuf && dSz > 0) snprintf(dateBuf, dSz, "%04d-%02d-%02d", yr, mo, dy);
 }
@@ -2185,57 +2378,72 @@ void resetDailyRollupStruct(DailyRollup &r, const char* dateKey) {
   r.hMin  = 99.0f; r.hMax  = 0.0f;
 }
 
+static inline bool rollupHasActivity(const DailyRollup &r) {
+  return (r.n > 0 || r.tests > 0 || r.dEc > 0 || r.dPhU > 0 || r.dPhD > 0 || r.lowW > 0);
+}
+
+static inline uint16_t addCapU16(uint16_t a, uint16_t b, uint16_t cap = 60000) {
+  uint32_t s = (uint32_t)a + (uint32_t)b;
+  return (s > cap) ? cap : (uint16_t)s;
+}
+
 void ensureRollupDateLocked(const char* dateKey) {
   if (!dateKey || !dateKey[0]) return;
   if (todayRollup.magic != DAILY_ROLLUP_MAGIC || todayRollup.dateKey[0] == '\0') {
     resetDailyRollupStruct(todayRollup, dateKey);
+    rollupRev++;
     return;
   }
   if (strcmp(todayRollup.dateKey, dateKey) != 0) {
     // Preserve yesterday's unsent rollup (e.g. if WiFi was offline across midnight)
-    if (cloudDailyDirty && (todayRollup.n > 0 || todayRollup.tests > 0 || todayRollup.dEc > 0 || todayRollup.dPhU > 0 || todayRollup.dPhD > 0 || todayRollup.lowW > 0)) {
+    if (cloudDailyDirty && rollupHasActivity(todayRollup)) {
       prevUnsentRollup = todayRollup;
       hasPrevUnsentRollup = true;
     }
     resetDailyRollupStruct(todayRollup, dateKey);
+    rollupLoadedFromNvs = false;
     cloudDailyDirty = false;
     pendingSaveRollup = true;
+    rollupRev++;
   }
 }
 
 void loadDailyRollup() {
   resetDailyRollupStruct(todayRollup, "");
+  rollupLoadedFromNvs = false;
   time_t nowSec = 0; time(&nowSec);
   char curDate[12] = "";
   if (nowSec >= 1700000000) formatManilaDateKeys((unsigned long)nowSec, NULL, 0, curDate, sizeof(curDate));
 
   DailyRollup tmp;
   bool loaded = false;
+  bool corrupt = false;
   if (xSemaphoreTake(nvsMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
     if (prefs.begin("sh_hist", true)) {
       if (prefs.getBytesLength("rollup") == sizeof(DailyRollup)) {
         prefs.getBytes("rollup", &tmp, sizeof(DailyRollup));
-        if (tmp.magic == DAILY_ROLLUP_MAGIC) {
-          tmp.dateKey[sizeof(tmp.dateKey) - 1] = '\0';
-          loaded = true;
-        }
+        tmp.dateKey[sizeof(tmp.dateKey) - 1] = '\0';
+        if (isDailyRollupSane(tmp)) loaded = true;
+        else corrupt = true;
       }
       prefs.end();
     }
     xSemaphoreGive(nvsMutex);
   }
+  if (corrupt) Serial.println("[HIST] Corrupt NVS daily rollup discarded; starting fresh.");
 
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
     if (loaded && curDate[0] && strcmp(tmp.dateKey, curDate) == 0) {
       todayRollup = tmp;
-      if (todayRollup.n > 0 || todayRollup.tests > 0 || todayRollup.dEc > 0 || todayRollup.dPhU > 0 || todayRollup.dPhD > 0 || todayRollup.lowW > 0) {
-        cloudDailyDirty = true;
-      }
+      rollupLoadedFromNvs = true;
+      if (rollupHasActivity(todayRollup)) cloudDailyDirty = true;
     } else if (curDate[0]) {
       resetDailyRollupStruct(todayRollup, curDate);
+      if (corrupt) pendingSaveRollup = true;
     } else if (loaded) {
       todayRollup = tmp;
     }
+    rollupRev++;
     xSemaphoreGive(stateMutex);
   }
   lastRollupNvsSaveMs = millis();
@@ -2245,7 +2453,7 @@ void saveDailyRollup() {
   DailyRollup snap;
   bool valid = false;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-    if (todayRollup.magic == DAILY_ROLLUP_MAGIC && todayRollup.dateKey[0] != '\0') {
+    if (todayRollup.magic == DAILY_ROLLUP_MAGIC && isValidDateKey(todayRollup.dateKey)) {
       snap = todayRollup;
       valid = true;
     }
@@ -2267,27 +2475,28 @@ void recordDailySampleLocked(unsigned long nowSec, float ph, float ec, float t, 
   char dateBuf[12];
   formatManilaDateKeys(nowSec, NULL, 0, dateBuf, sizeof(dateBuf));
   ensureRollupDateLocked(dateBuf);
+  if (todayRollup.n >= 60000) return;
 
-  if (todayRollup.n < 60000) todayRollup.n++;
+  todayRollup.n++;
   bool okPh = false, okEc = false;
-  if (phEcValid && !isnan(ph) && ph > 0.5f && ph < 13.5f) {
+  if (phEcValid && isfinite(ph) && ph > 0.5f && ph < 13.5f && todayRollup.phN < 60000) {
     todayRollup.phN++;
     todayRollup.phSum += ph;
     if (ph < todayRollup.phMin) todayRollup.phMin = ph;
     if (ph > todayRollup.phMax) todayRollup.phMax = ph;
     okPh = true;
   }
-  if (phEcValid && !isnan(ec) && ec > 0.02f && ec < 20.0f) {
+  if (phEcValid && isfinite(ec) && ec > 0.02f && ec < 20.0f && todayRollup.ecN < 60000) {
     todayRollup.ecN++;
     todayRollup.ecSum += ec;
     if (ec < todayRollup.ecMin) todayRollup.ecMin = ec;
     if (ec > todayRollup.ecMax) todayRollup.ecMax = ec;
     okEc = true;
   }
-  if (okPh && okEc && ph >= targetPHMin && ph <= targetPHMax && ec >= targetECMin && ec <= targetECMax) {
+  if (okPh && okEc && ph >= targetPHMin && ph <= targetPHMax && ec >= targetECMin && ec <= targetECMax && todayRollup.okN < 60000) {
     todayRollup.okN++;
   }
-  if (climValid && !isnan(t) && t > -20.0f && t < 75.0f && !isnan(h) && h >= 0.0f && h <= 100.0f) {
+  if (climValid && isfinite(t) && t > -20.0f && t < 75.0f && isfinite(h) && h >= 0.0f && h <= 100.0f && todayRollup.cN < 60000) {
     todayRollup.cN++;
     todayRollup.tSum += t;
     if (t < todayRollup.tMin) todayRollup.tMin = t;
@@ -2299,8 +2508,61 @@ void recordDailySampleLocked(unsigned long nowSec, float ph, float ec, float t, 
   }
   todayRollup.upd = (uint32_t)nowSec;
   cloudDailyDirty = true;
-  if (millis() - lastRollupNvsSaveMs >= 1800000UL) {
+  rollupRev++;
+  // Persist first sample of the day and every 30 min thereafter (works online & offline)
+  if (todayRollup.n == 1 || (millis() - lastRollupNvsSaveMs >= 1800000UL)) {
     pendingSaveRollup = true;
+  }
+}
+
+// Offline-first sampler: updates todayRollup once per test/interval (zero double-counting when WiFi reconnects)
+void tickDailyRollupSampler() {
+  if (!isLicensed || otaInProgress || voiceUploading) return;
+  if (SIMULATE_SENSORS) {
+    pendingCloudTestLog = false;
+    return;
+  }
+  time_t nowSec = 0; time(&nowSec);
+  if (nowSec < 1700000000) return;
+
+  unsigned long nowMs = millis();
+  bool isTestSnap = pendingCloudTestLog;
+  bool periodicDue = (cloudLogIntervalMin > 0) && (!hasTakenLocalRollup || (nowMs - lastLocalRollupMs >= (unsigned long)cloudLogIntervalMin * 60000UL));
+  if (!isTestSnap && !periodicDue) return;
+
+  float sPh = currentPH, sEc = currentEC, sT = currentTemp, sH = currentHum;
+  int sAqi = currentAQI;
+  bool phEcValid = hasValidValveReading && ((isfinite(sPh) && sPh > 0.5f && sPh < 13.5f) || (isfinite(sEc) && sEc > 0.02f && sEc < 20.0f));
+  bool climValid = climateConnected && isfinite(sT) && sT > -20.0f && sT < 75.0f && isfinite(sH) && sH >= 0.0f && sH <= 100.0f;
+
+  if (!phEcValid && !climValid) {
+    if (isTestSnap) pendingCloudTestLog = false; // Avoid stuck flag when all probes are unplugged
+    return;
+  }
+
+  char dateBuf[12];
+  formatManilaDateKeys((unsigned long)nowSec, NULL, 0, dateBuf, sizeof(dateBuf));
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    recordDailySampleLocked((unsigned long)nowSec, sPh, sEc, sT, sH, sAqi, phEcValid, climValid);
+    // Queue latest point snapshot for Firebase /history/logs (never overwrite an unsent test point with periodic)
+    if (!pendingCloudPt.valid || isTestSnap || pendingCloudPt.src != 'T') {
+      pendingCloudPt.valid = true;
+      pendingCloudPt.ts = (uint32_t)nowSec;
+      strncpy(pendingCloudPt.dateKey, dateBuf, sizeof(pendingCloudPt.dateKey) - 1);
+      pendingCloudPt.dateKey[sizeof(pendingCloudPt.dateKey) - 1] = '\0';
+      pendingCloudPt.src = isTestSnap ? 'T' : 'P';
+      pendingCloudPt.ph = sPh;
+      pendingCloudPt.ec = sEc;
+      pendingCloudPt.t  = sT;
+      pendingCloudPt.h  = sH;
+      pendingCloudPt.aqi = (int16_t)constrain(sAqi, 0, 100);
+      pendingCloudPt.phEcValid = phEcValid;
+      pendingCloudPt.climValid = climValid;
+    }
+    xSemaphoreGive(stateMutex);
+    if (isTestSnap) pendingCloudTestLog = false;
+    hasTakenLocalRollup = true;
+    lastLocalRollupMs = nowMs;
   }
 }
 
@@ -2316,6 +2578,8 @@ void queueCloudEvent(const char* cat, const char* sev, const String &msg, bool i
     CloudEventItem it;
     memset(&it, 0, sizeof(it));
     it.ts = ts;
+    it.seqId = cloudEvtNextSeqId++;
+    if (cloudEvtNextSeqId == 0) cloudEvtNextSeqId = 1;
     strncpy(it.cat, cat ? cat : "INFO", sizeof(it.cat) - 1);
     strncpy(it.sev, sev ? sev : "info", sizeof(it.sev) - 1);
     strncpy(it.msg, clean.c_str(), sizeof(it.msg) - 1);
@@ -2345,14 +2609,15 @@ void queueCloudEvent(const char* cat, const char* sev, const String &msg, bool i
         char dateBuf[12];
         formatManilaDateKeys(ts, NULL, 0, dateBuf, sizeof(dateBuf));
         ensureRollupDateLocked(dateBuf);
-        if (incDEc) todayRollup.dEc++;
-        if (incDPhU) todayRollup.dPhU++;
-        if (incDPhD) todayRollup.dPhD++;
-        if (incTest) todayRollup.tests++;
-        if (incLowW) todayRollup.lowW++;
+        if (incDEc && todayRollup.dEc < 60000) todayRollup.dEc++;
+        if (incDPhU && todayRollup.dPhU < 60000) todayRollup.dPhU++;
+        if (incDPhD && todayRollup.dPhD < 60000) todayRollup.dPhD++;
+        if (incTest && todayRollup.tests < 60000) todayRollup.tests++;
+        if (incLowW && todayRollup.lowW < 60000) todayRollup.lowW++;
         todayRollup.upd = ts;
         cloudDailyDirty = true;
         pendingSaveRollup = true;
+        rollupRev++;
       }
     }
     xSemaphoreGive(stateMutex);
@@ -2388,19 +2653,27 @@ String buildTodayStatusFields() {
   DailyRollup s;
   resetDailyRollupStruct(s, "");
   int pend = 0;
+  bool fbCfg = false;
+  String hErr = "";
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(40)) == pdTRUE) {
     s = todayRollup;
-    pend = cloudEvtCount;
+    pend = cloudEvtCount + (pendingCloudPt.valid ? 1 : 0);
+    fbCfg = (FIREBASE_URL.length() > 12 && (FIREBASE_URL.startsWith("http://") || FIREBASE_URL.startsWith("https://")));
+    hErr = lastHistErr;
     xSemaphoreGive(stateMutex);
   }
-  String o; o.reserve(240);
-  o  = "\"logMin\":" + String(cloudLogIntervalMin) + ",\"histSyncTs\":" + String(lastCloudHistSyncTs) + ",\"histPend\":" + String(pend) + ",";
+  String o; o.reserve(280);
+  o  = "\"logMin\":" + String(cloudLogIntervalMin) + ",\"histSyncTs\":" + String(lastCloudHistSyncTs) + ",\"histPend\":" + String(pend) + ",\"fbCfg\":" + String(fbCfg ? "true" : "false") + ",\"histErr\":\"" + escapeJson(hErr) + "\",";
   o += "\"tdN\":" + String(s.n) + ",\"tdPh\":" + fmtJsonFloat(s.phN > 0 ? s.phSum / s.phN : 0.0f, 2) + ",\"tdEc\":" + fmtJsonFloat(s.ecN > 0 ? s.ecSum / s.ecN : 0.0f, 2) + ",\"tdT\":" + fmtJsonFloat(s.cN > 0 ? s.tSum / s.cN : 0.0f, 1) + ",\"tdH\":" + fmtJsonFloat(s.cN > 0 ? s.hSum / s.cN : 0.0f, 1) + ",\"tdTests\":" + String(s.tests) + ",\"tdDEc\":" + String(s.dEc) + ",\"tdDPh\":" + String(s.dPhU + s.dPhD) + ",\"tdLowW\":" + String(s.lowW) + ",";
   return o;
 }
 
 void flushCloudHistory(const String &baseDevPath, const String &authQ) {
-  if (!isLicensed || otaInProgress || voiceUploading || !hasValidWifiSta() || SIMULATE_SENSORS) return;
+  if (!isLicensed || otaInProgress || voiceUploading || !hasValidWifiSta()) return;
+  if (SIMULATE_SENSORS) {
+    pendingCloudTestLog = false;
+    return;
+  }
   time_t nowSec = 0; time(&nowSec);
   if (nowSec < 1700000000) return;
 
@@ -2409,7 +2682,26 @@ void flushCloudHistory(const String &baseDevPath, const String &authQ) {
   String monthKey = String(monthBuf);
   String dateKey  = String(dateBuf);
 
+  // 0. Detect deviceId rename or FIREBASE_URL change to prevent cross-device rollup pollution
+  if (lastHistBasePath.length() > 0 && lastHistBasePath != baseDevPath) {
+    lastSyncedMonthKey = "";
+    cloudHydratedDateKey = "";
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(60)) == pdTRUE) {
+      resetDailyRollupStruct(todayRollup, dateBuf);
+      hasPrevUnsentRollup = false;
+      pendingCloudPt.valid = false;
+      rollupLoadedFromNvs = false;
+      cloudDailyDirty = false;
+      pendingSaveRollup = true;
+      rollupRev++;
+      invalidateHistProxyCacheLocked();
+      xSemaphoreGive(stateMutex);
+    }
+  }
+  lastHistBasePath = baseDevPath;
+
   HTTPClient hHttp;
+  hHttp.setReuse(false);
   hHttp.setConnectTimeout(2200);
   hHttp.setTimeout(2800);
 
@@ -2420,15 +2712,17 @@ void flushCloudHistory(const String &baseDevPath, const String &authQ) {
     hHttp.addHeader("Content-Type", "application/json");
     int code = hHttp.PUT(body);
     hHttp.end();
-    if (code == 401) { fbIdToken = ""; return false; }
-    return (code == 200);
+    if (code == 401) { fbIdToken = ""; fbTokenTime = 0; setLastHistErrSafe("HTTP 401"); return false; }
+    if (code != 200) { setLastHistErrSafe("HTTP " + String(code)); return false; }
+    setLastHistErrSafe("");
+    return true;
   };
 
   // 1. Flush yesterday's unsent rollup first if offline across Manila midnight
   bool doPrev = false;
   DailyRollup prevSnap;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(40)) == pdTRUE) {
-    if (hasPrevUnsentRollup && prevUnsentRollup.dateKey[0] != '\0') {
+    if (hasPrevUnsentRollup && isValidDateKey(prevUnsentRollup.dateKey)) {
       prevSnap = prevUnsentRollup;
       doPrev = true;
     }
@@ -2444,64 +2738,93 @@ void flushCloudHistory(const String &baseDevPath, const String &authQ) {
     }
   }
 
-  // 2. Once per day/boot: if local NVS rollup is empty (e.g. fresh flash), hydrate today's existing cloud rollup before writing
-  bool shouldHydrate = false;
+  // 2. Once per boot/day: if NOT restored from today's NVS (or empty), merge cloud rollup + any pre-sync local delta
   if (cloudHydratedDateKey != dateKey) {
+    bool shouldHydrate = false;
     if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(40)) == pdTRUE) {
       ensureRollupDateLocked(dateBuf);
-      shouldHydrate = (todayRollup.n == 0);
+      shouldHydrate = (!rollupLoadedFromNvs || !rollupHasActivity(todayRollup));
       xSemaphoreGive(stateMutex);
     }
     if (shouldHydrate) {
+      String body;
       String gUrl = baseDevPath + "/history/daily/" + monthKey + "/" + dateKey + ".json" + authQ;
-      if (hHttp.begin(gUrl)) {
-        int gc = hHttp.GET();
-        if (gc == 200) {
-          String body = hHttp.getString();
-          if (body != "null" && body.length() > 16) {
-            uint16_t rn = (uint16_t)max(0.0f, extractJsonFloat(body, "\"n\":", 0));
-            if (rn > 0 && xSemaphoreTake(stateMutex, pdMS_TO_TICKS(60)) == pdTRUE) {
-              ensureRollupDateLocked(dateBuf);
-              if (todayRollup.n == 0) {
-                uint16_t locDEc = todayRollup.dEc, locDPhU = todayRollup.dPhU, locDPhD = todayRollup.dPhD, locTests = todayRollup.tests, locLowW = todayRollup.lowW;
-                todayRollup.n      = rn;
-                todayRollup.phN    = (uint16_t)max(0.0f, extractJsonFloat(body, "\"phN\":", 0));
-                todayRollup.ecN    = (uint16_t)max(0.0f, extractJsonFloat(body, "\"ecN\":", 0));
-                todayRollup.cN     = (uint16_t)max(0.0f, extractJsonFloat(body, "\"cN\":", 0));
-                todayRollup.okN    = (uint16_t)max(0.0f, extractJsonFloat(body, "\"okN\":", 0));
-                todayRollup.phSum  = extractJsonFloat(body, "\"phSum\":", 0);
-                float rPhMin       = extractJsonFloat(body, "\"phMin\":", 99.0f);
-                todayRollup.phMin  = (todayRollup.phN > 0 && rPhMin > 0.1f) ? rPhMin : 99.0f;
-                todayRollup.phMax  = extractJsonFloat(body, "\"phMax\":", 0);
-                todayRollup.ecSum  = extractJsonFloat(body, "\"ecSum\":", 0);
-                float rEcMin       = extractJsonFloat(body, "\"ecMin\":", 99.0f);
-                todayRollup.ecMin  = (todayRollup.ecN > 0 && rEcMin > 0.01f) ? rEcMin : 99.0f;
-                todayRollup.ecMax  = extractJsonFloat(body, "\"ecMax\":", 0);
-                todayRollup.tSum   = extractJsonFloat(body, "\"tSum\":", 0);
-                todayRollup.tMin   = (todayRollup.cN > 0) ? extractJsonFloat(body, "\"tMin\":", 99.0f) : 99.0f;
-                todayRollup.tMax   = (todayRollup.cN > 0) ? extractJsonFloat(body, "\"tMax\":", -99.0f) : -99.0f;
-                todayRollup.hSum   = extractJsonFloat(body, "\"hSum\":", 0);
-                todayRollup.hMin   = (todayRollup.cN > 0) ? extractJsonFloat(body, "\"hMin\":", 99.0f) : 99.0f;
-                todayRollup.hMax   = extractJsonFloat(body, "\"hMax\":", 0);
-                todayRollup.aqiSum = (uint32_t)max(0.0f, extractJsonFloat(body, "\"aqiSum\":", 0));
-                todayRollup.dEc    = (uint16_t)max(0.0f, extractJsonFloat(body, "\"dEc\":", 0)) + locDEc;
-                todayRollup.dPhU   = (uint16_t)max(0.0f, extractJsonFloat(body, "\"dPhU\":", 0)) + locDPhU;
-                todayRollup.dPhD   = (uint16_t)max(0.0f, extractJsonFloat(body, "\"dPhD\":", 0)) + locDPhD;
-                todayRollup.tests  = (uint16_t)max(0.0f, extractJsonFloat(body, "\"tests\":", 0)) + locTests;
-                todayRollup.lowW   = (uint16_t)max(0.0f, extractJsonFloat(body, "\"lowW\":", 0)) + locLowW;
-                todayRollup.upd    = (uint32_t)nowSec;
-                pendingSaveRollup  = true;
-              }
-              xSemaphoreGive(stateMutex);
+      int gc = httpGetBounded(hHttp, gUrl, body, 4096UL);
+      if (gc == HTTP_CODE_OK) {
+        body.trim();
+        if (body != "null" && body.length() > 16) {
+          uint16_t rn     = (uint16_t)constrain((long)extractJsonFloat(body, "\"n\":", 0), 0L, 60000L);
+          uint16_t rPhN   = (uint16_t)constrain((long)extractJsonFloat(body, "\"phN\":", 0), 0L, 60000L);
+          uint16_t rEcN   = (uint16_t)constrain((long)extractJsonFloat(body, "\"ecN\":", 0), 0L, 60000L);
+          uint16_t rCN    = (uint16_t)constrain((long)extractJsonFloat(body, "\"cN\":", 0), 0L, 60000L);
+          uint16_t rOkN   = (uint16_t)constrain((long)extractJsonFloat(body, "\"okN\":", 0), 0L, 60000L);
+          uint16_t rDEc   = (uint16_t)constrain((long)extractJsonFloat(body, "\"dEc\":", 0), 0L, 60000L);
+          uint16_t rDPhU  = (uint16_t)constrain((long)extractJsonFloat(body, "\"dPhU\":", 0), 0L, 60000L);
+          uint16_t rDPhD  = (uint16_t)constrain((long)extractJsonFloat(body, "\"dPhD\":", 0), 0L, 60000L);
+          uint16_t rTests = (uint16_t)constrain((long)extractJsonFloat(body, "\"tests\":", 0), 0L, 60000L);
+          uint16_t rLowW  = (uint16_t)constrain((long)extractJsonFloat(body, "\"lowW\":", 0), 0L, 60000L);
+          if ((rn > 0 || rTests > 0 || rDEc > 0 || rDPhU > 0 || rDPhD > 0 || rLowW > 0) &&
+              xSemaphoreTake(stateMutex, pdMS_TO_TICKS(60)) == pdTRUE) {
+            ensureRollupDateLocked(dateBuf);
+            bool locHadData = rollupHasActivity(todayRollup);
+            todayRollup.n     = addCapU16(todayRollup.n, rn);
+            if (rPhN > 0) {
+              float rPhSum = max(0.0f, extractJsonFloat(body, "\"phSum\":", 0));
+              float rPhMin = extractJsonFloat(body, "\"phMin\":", 99.0f);
+              float rPhMax = extractJsonFloat(body, "\"phMax\":", 0.0f);
+              todayRollup.phN   = addCapU16(todayRollup.phN, rPhN);
+              todayRollup.phSum += rPhSum;
+              if (rPhMin > 0.1f && rPhMin < todayRollup.phMin) todayRollup.phMin = rPhMin;
+              if (rPhMax > 0.1f && rPhMax < 15.0f && rPhMax > todayRollup.phMax) todayRollup.phMax = rPhMax;
             }
+            if (rEcN > 0) {
+              float rEcSum = max(0.0f, extractJsonFloat(body, "\"ecSum\":", 0));
+              float rEcMin = extractJsonFloat(body, "\"ecMin\":", 99.0f);
+              float rEcMax = extractJsonFloat(body, "\"ecMax\":", 0.0f);
+              todayRollup.ecN   = addCapU16(todayRollup.ecN, rEcN);
+              todayRollup.ecSum += rEcSum;
+              if (rEcMin > 0.01f && rEcMin < todayRollup.ecMin) todayRollup.ecMin = rEcMin;
+              if (rEcMax > 0.01f && rEcMax < 25.0f && rEcMax > todayRollup.ecMax) todayRollup.ecMax = rEcMax;
+            }
+            if (rCN > 0) {
+              float rTSum = extractJsonFloat(body, "\"tSum\":", 0);
+              float rTMin = extractJsonFloat(body, "\"tMin\":", 99.0f);
+              float rTMax = extractJsonFloat(body, "\"tMax\":", -99.0f);
+              float rHSum = max(0.0f, extractJsonFloat(body, "\"hSum\":", 0));
+              float rHMin = extractJsonFloat(body, "\"hMin\":", 99.0f);
+              float rHMax = extractJsonFloat(body, "\"hMax\":", 0.0f);
+              todayRollup.cN   = addCapU16(todayRollup.cN, rCN);
+              todayRollup.tSum += rTSum;
+              if (rTMin > -30.0f && rTMin < 85.0f && rTMin < todayRollup.tMin) todayRollup.tMin = rTMin;
+              if (rTMax > -30.0f && rTMax < 85.0f && rTMax > todayRollup.tMax) todayRollup.tMax = rTMax;
+              todayRollup.hSum += rHSum;
+              if (rHMin >= 0.0f && rHMin <= 100.0f && rHMin < todayRollup.hMin) todayRollup.hMin = rHMin;
+              if (rHMax >= 0.0f && rHMax <= 100.0f && rHMax > todayRollup.hMax) todayRollup.hMax = rHMax;
+              todayRollup.aqiSum += (uint32_t)max(0.0f, extractJsonFloat(body, "\"aqiSum\":", 0));
+            }
+            todayRollup.okN   = addCapU16(todayRollup.okN, rOkN);
+            todayRollup.dEc   = addCapU16(todayRollup.dEc, rDEc);
+            todayRollup.dPhU  = addCapU16(todayRollup.dPhU, rDPhU);
+            todayRollup.dPhD  = addCapU16(todayRollup.dPhD, rDPhD);
+            todayRollup.tests = addCapU16(todayRollup.tests, rTests);
+            todayRollup.lowW  = addCapU16(todayRollup.lowW, rLowW);
+            todayRollup.upd   = (uint32_t)nowSec;
+            rollupLoadedFromNvs = true;
+            if (locHadData) cloudDailyDirty = true;
+            pendingSaveRollup = true;
+            rollupRev++;
+            xSemaphoreGive(stateMutex);
           }
-          cloudHydratedDateKey = dateKey;
-        } else if (gc == 401) {
-          fbIdToken = "";
-          hHttp.end();
-          return;
         }
-        hHttp.end();
+        cloudHydratedDateKey = dateKey;
+        setLastHistErrSafe("");
+      } else if (gc == 401) {
+        fbIdToken = "";
+        fbTokenTime = 0;
+        setLastHistErrSafe("HTTP 401");
+        return;
+      } else {
+        setLastHistErrSafe("HTTP " + String(gc));
       }
       if (cloudHydratedDateKey != dateKey) return; // Retry next cycle if GET failed so we never clobber cloud today
     } else {
@@ -2518,31 +2841,31 @@ void flushCloudHistory(const String &baseDevPath, const String &authQ) {
     }
   }
 
-  // 4. Take periodic or immediate post-test telemetry snapshot
-  unsigned long nowMs = millis();
-  bool isTestSnap = pendingCloudTestLog;
-  bool periodicDue = (cloudLogIntervalMin > 0) && (lastCloudLogMs == 0 || (nowMs - lastCloudLogMs >= (unsigned long)cloudLogIntervalMin * 60000UL));
-  bool phEcValid = hasValidValveReading && (currentPH > 0.5f || currentEC > 0.02f);
-  bool climValid = climateConnected && (currentTemp > -20.0f && currentTemp < 75.0f);
-
-  if ((isTestSnap || periodicDue) && (phEcValid || climValid)) {
-    float sPh = currentPH, sEc = currentEC, sT = currentTemp, sH = currentHum;
-    int sAqi = currentAQI;
+  // 4. Push pending periodic/post-test point snapshot (already recorded once in todayRollup by tickDailyRollupSampler)
+  PendingCloudPoint ptSnap;
+  ptSnap.valid = false;
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(40)) == pdTRUE) {
+    if (pendingCloudPt.valid && isValidDateKey(pendingCloudPt.dateKey) && pendingCloudPt.ts >= 1700000000UL) {
+      ptSnap = pendingCloudPt;
+    }
+    xSemaphoreGive(stateMutex);
+  }
+  if (ptSnap.valid) {
     String pt; pt.reserve(140);
-    pt  = "{\"ts\":" + String((unsigned long)nowSec) + ",\"src\":\"" + String(isTestSnap ? "T" : "P") + "\",";
-    pt += "\"ph\":" + (phEcValid && sPh > 0.5f && sPh < 13.5f ? fmtJsonFloat(sPh, 2) : String("null")) + ",";
-    pt += "\"ec\":" + (phEcValid && sEc > 0.02f && sEc < 20.0f ? fmtJsonFloat(sEc, 2) : String("null")) + ",";
-    pt += "\"t\":"  + (climValid ? fmtJsonFloat(sT, 1) : String("null")) + ",";
-    pt += "\"h\":"  + (climValid ? fmtJsonFloat(sH, 1) : String("null")) + ",";
-    pt += "\"aqi\":" + String(constrain(sAqi, 0, 100)) + "}";
+    pt  = "{\"ts\":" + String(ptSnap.ts) + ",\"src\":\"" + String(ptSnap.src) + "\",";
+    pt += "\"ph\":" + (ptSnap.phEcValid && isfinite(ptSnap.ph) && ptSnap.ph > 0.5f && ptSnap.ph < 13.5f ? fmtJsonFloat(ptSnap.ph, 2) : String("null")) + ",";
+    pt += "\"ec\":" + (ptSnap.phEcValid && isfinite(ptSnap.ec) && ptSnap.ec > 0.02f && ptSnap.ec < 20.0f ? fmtJsonFloat(ptSnap.ec, 2) : String("null")) + ",";
+    pt += "\"t\":"  + (ptSnap.climValid ? fmtJsonFloat(ptSnap.t, 1) : String("null")) + ",";
+    pt += "\"h\":"  + (ptSnap.climValid ? fmtJsonFloat(ptSnap.h, 1) : String("null")) + ",";
+    pt += "\"aqi\":" + String(constrain((int)ptSnap.aqi, 0, 100)) + "}";
 
-    if (putJson("/history/logs/" + dateKey + "/" + String((unsigned long)nowSec) + ".json", pt)) {
-      if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-        recordDailySampleLocked((unsigned long)nowSec, sPh, sEc, sT, sH, sAqi, phEcValid, climValid);
+    if (putJson("/history/logs/" + String(ptSnap.dateKey) + "/" + String(ptSnap.ts) + ".json", pt)) {
+      if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(40)) == pdTRUE) {
+        if (pendingCloudPt.valid && pendingCloudPt.ts == ptSnap.ts && pendingCloudPt.src == ptSnap.src) {
+          pendingCloudPt.valid = false;
+        }
         xSemaphoreGive(stateMutex);
       }
-      pendingCloudTestLog = false;
-      lastCloudLogMs = nowMs;
       lastCloudHistSyncTs = (unsigned long)nowSec;
     } else {
       return;
@@ -2569,14 +2892,14 @@ void flushCloudHistory(const String &baseDevPath, const String &authQ) {
     String ej; ej.reserve(220);
     ej  = "{\"ts\":" + String(ev.ts) + ",\"cat\":\"" + String(ev.cat) + "\",\"sev\":\"" + String(ev.sev) + "\",";
     ej += "\"msg\":\"" + escapeJson(String(ev.msg)) + "\",";
-    ej += "\"ph\":" + (ev.ph > 0.5f && ev.ph < 13.5f ? fmtJsonFloat(ev.ph, 2) : String("null")) + ",";
-    ej += "\"ec\":" + (ev.ec > 0.02f && ev.ec < 20.0f ? fmtJsonFloat(ev.ec, 2) : String("null")) + ",";
-    ej += "\"t\":"  + (ev.t > -20.0f && ev.t < 75.0f ? fmtJsonFloat(ev.t, 1) : String("null")) + ",";
-    ej += "\"h\":"  + (ev.h >= 0.0f && ev.h <= 100.0f ? fmtJsonFloat(ev.h, 1) : String("null")) + "}";
+    ej += "\"ph\":" + (isfinite(ev.ph) && ev.ph > 0.5f && ev.ph < 13.5f ? fmtJsonFloat(ev.ph, 2) : String("null")) + ",";
+    ej += "\"ec\":" + (isfinite(ev.ec) && ev.ec > 0.02f && ev.ec < 20.0f ? fmtJsonFloat(ev.ec, 2) : String("null")) + ",";
+    ej += "\"t\":"  + (isfinite(ev.t) && ev.t > -20.0f && ev.t < 75.0f ? fmtJsonFloat(ev.t, 1) : String("null")) + ",";
+    ej += "\"h\":"  + (isfinite(ev.h) && ev.h >= 0.0f && ev.h <= 100.0f ? fmtJsonFloat(ev.h, 1) : String("null")) + "}";
 
     if (putJson("/history/events/" + String(evDate) + "/" + key + ".json", ej)) {
       if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(40)) == pdTRUE) {
-        if (cloudEvtCount > 0) {
+        if (cloudEvtCount > 0 && cloudEvtQueue[cloudEvtHead].seqId == ev.seqId) {
           cloudEvtHead = (cloudEvtHead + 1) % CLOUD_EVT_QUEUE_SIZE;
           cloudEvtCount--;
         }
@@ -2588,12 +2911,14 @@ void flushCloudHistory(const String &baseDevPath, const String &authQ) {
     }
   }
 
-  // 6. Push updated daily rollup summary if dirty
+  // 6. Push updated daily rollup summary if dirty (race-free via monotonic rollupRev)
   bool pushDaily = false;
   DailyRollup curSnap;
+  uint32_t curRev = 0;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(40)) == pdTRUE) {
-    if (cloudDailyDirty && todayRollup.dateKey[0] != '\0') {
+    if (cloudDailyDirty && isValidDateKey(todayRollup.dateKey)) {
       curSnap = todayRollup;
+      curRev = rollupRev;
       pushDaily = true;
     }
     xSemaphoreGive(stateMutex);
@@ -2602,7 +2927,7 @@ void flushCloudHistory(const String &baseDevPath, const String &authQ) {
     String curMonth = String(curSnap.dateKey).substring(0, 7);
     if (putJson("/history/daily/" + curMonth + "/" + String(curSnap.dateKey) + ".json", buildDailyRollupJson(curSnap))) {
       if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(40)) == pdTRUE) {
-        if (todayRollup.upd == curSnap.upd && strcmp(todayRollup.dateKey, curSnap.dateKey) == 0) {
+        if (rollupRev == curRev && strcmp(todayRollup.dateKey, curSnap.dateKey) == 0) {
           cloudDailyDirty = false;
         }
         xSemaphoreGive(stateMutex);
@@ -2611,13 +2936,89 @@ void flushCloudHistory(const String &baseDevPath, const String &authQ) {
     }
   }
 
-  // 7. Periodically persist today's rollup in NVS (~112 bytes, survives brownout/restart)
+  // 7. Persist today's rollup in NVS (~112 bytes, survives brownout/restart)
   if (pendingSaveRollup) {
     pendingSaveRollup = false;
     saveDailyRollup();
   }
 }
 
+// Non-blocking Firebase GET proxy executed on Core 0 when Local UI calls GET /api/history
+void serviceHistoryProxyRequest() {
+  if (!histReqPending || otaInProgress || voiceUploading || !isLicensed || !hasValidWifiSta()) return;
+  String reqKey = "", relPath = "", fbCopy = "", devCopy = "";
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    if (!histReqPending) { xSemaphoreGive(stateMutex); return; }
+    reqKey = histReqKey;
+    relPath = histReqRelPath;
+    fbCopy = FIREBASE_URL;
+    devCopy = deviceId;
+    // Free previous buffer before fetching a different key so internal heap never peaks at 2x48KB
+    invalidateHistProxyCacheLocked();
+    xSemaphoreGive(stateMutex);
+  } else {
+    return;
+  }
+
+  fbCopy.trim();
+  while (fbCopy.endsWith("/")) fbCopy.remove(fbCopy.length() - 1);
+  String body = "", errStr = "";
+  int httpCode = 0;
+
+  if (fbCopy.length() <= 12 || devCopy.length() < 3 || (!fbCopy.startsWith("http://") && !fbCopy.startsWith("https://"))) {
+    errStr = "NO_FIREBASE";
+  } else if (!ensureFirebaseAuth()) {
+    errStr = "AUTH_FAILED";
+    httpCode = 401;
+  } else {
+    String baseDevPath = fbCopy + "/SmartHydro/devices/" + devCopy;
+    String authQ = (fbIdToken.length() > 50) ? ("?auth=" + fbIdToken) : "";
+    HTTPClient pHttp;
+    pHttp.setReuse(false);
+    pHttp.setConnectTimeout(2500);
+    pHttp.setTimeout(3800);
+
+    httpCode = httpGetBounded(pHttp, baseDevPath + relPath + authQ, body, HIST_PROXY_MAX_BYTES);
+    if (httpCode == 401) {
+      fbIdToken = "";
+      fbTokenTime = 0;
+      if (ensureFirebaseAuth()) {
+        authQ = (fbIdToken.length() > 50) ? ("?auth=" + fbIdToken) : "";
+        httpCode = httpGetBounded(pHttp, baseDevPath + relPath + authQ, body, HIST_PROXY_MAX_BYTES);
+      }
+    }
+
+    if (httpCode == HTTP_CODE_OK) {
+      body.trim();
+      if (body.length() == 0) body = "null";
+      char fc = body[0];
+      if (fc != '{' && fc != '[' && body != "null") {
+        body = "";
+        errStr = "BAD_JSON";
+      }
+    } else if (httpCode == -413) {
+      errStr = "TOO_LARGE";
+    } else if (httpCode == -507) {
+      errStr = "LOW_HEAP";
+    } else if (httpCode == -503) {
+      errStr = "BUSY";
+    } else {
+      errStr = "HTTP " + String(httpCode);
+    }
+  }
+
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(80)) == pdTRUE) {
+    histCacheKey = reqKey;
+    histCacheJson = body;
+    histCacheErr = errStr;
+    histCacheHttp = httpCode;
+    histCacheMs = millis();
+    histCacheValid = true;
+    lastHistErr = errStr;
+    if (histReqKey == reqKey) histReqPending = false;
+    xSemaphoreGive(stateMutex);
+  }
+}
 void syncWithCloud() {
   if (!isLicensed || otaInProgress || voiceUploading || !hasValidWifiSta()) return;
   String fbCopy = "", devCopy = "";
@@ -2636,6 +3037,7 @@ void syncWithCloud() {
   String baseDevPath = fbCopy + "/SmartHydro/devices/" + devCopy;
 
   HTTPClient https;
+  https.setReuse(false);
   https.setConnectTimeout(2500);
   https.setTimeout(3000);
 
@@ -2648,10 +3050,11 @@ void syncWithCloud() {
     int getCode = https.GET();
     if (getCode == 401) {
       fbIdToken = "";
+      fbTokenTime = 0;
       got401 = true;
     }
-    if (getCode == 200) {
-      String cmd = https.getString();
+    String cmd;
+    if (getCode == 200 && httpReadBodyBounded(https, cmd, 16384UL) == HTTP_CODE_OK) {
       if (cmd != "null" && cmd.length() > 4) {
         if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(150)) == pdTRUE) {
           shouldClearCmd = true;
@@ -2667,10 +3070,15 @@ void syncWithCloud() {
 
           bVal = extractJsonBool(cmd, "\"simMode\":");
           if (bVal == 1) {
-            SIMULATE_SENSORS = true; pendingSaveSettings = true; forceSensorRefresh = true;
+            SIMULATE_SENSORS = true; pendingCloudTestLog = false; pendingCloudPt.valid = false;
+            pendingSaveSettings = true; forceSensorRefresh = true;
             latestAlertMsg = "Test Simulation Mode ENABLED.";
           } else if (bVal == 0) {
-            SIMULATE_SENSORS = false; pendingSaveSettings = true; forceSensorRefresh = true;
+            SIMULATE_SENSORS = false; pendingCloudTestLog = false; pendingCloudPt.valid = false;
+            ads1Connected = false; ads2Connected = false; climateConnected = false;
+            ads1MissCount = 0; ads2MissCount = 0; hasValidValveReading = false;
+            currentPH = 0.0f; currentEC = 0.0f; currentTemp = 0.0f; currentHum = 0.0f;
+            pendingSaveSettings = true; forceSensorRefresh = true;
             latestAlertMsg = "Real Hardware Sensor Mode ENABLED.";
           }
 
@@ -2840,7 +3248,7 @@ void syncWithCloud() {
   String statusUrl = baseDevPath + "/status.json" + authQ;
   if (https.begin(statusUrl)) {
     https.addHeader("Content-Type", "application/json");
-    String json; json.reserve(3700);
+    String json; json.reserve(3800);
     json = "{\"deviceId\":\"" + escapeJson(devCopy) + "\",\"ph\":" + fmtJsonFloat(currentPH, 2) + ",\"ec\":" + fmtJsonFloat(currentEC, 2) + ",\"temp\":" + fmtJsonFloat(currentTemp, 1) + ",\"hum\":" + fmtJsonFloat(currentHum, 1) + ",\"aqi\":" + String(currentAQI) + ",";
     json += "\"simMode\":" + String(SIMULATE_SENSORS ? "true" : "false") + ",\"adsOk\":" + String(ads1Connected ? "true" : "false") + ",\"ads2Ok\":" + String(ads2Connected ? "true" : "false") + ",\"lcdOk\":" + String(lcdConnected ? "true" : "false") + ",\"dhtOk\":" + String(climateConnected ? "true" : "false") + ",";
     json += "\"rtcOk\":" + String(rtcConnected ? "true" : "false") + ",\"rtcBatLow\":" + String(rtcBatteryLost ? "true" : "false") + ",\"clockOk\":" + String(clockOk ? "true" : "false") + ",\"unixTime\":" + String(clockOk ? (unsigned long)nowSec : 0UL) + ",\"phTime\":\"" + escapeJson(phTimeStr) + "\",\"clockSrc\":\"" + escapeJson(clkSrcCopy) + "\",";
@@ -2873,7 +3281,7 @@ void syncWithCloud() {
     }
     json += "]}";
     int putCode = https.PUT(json);
-    if (putCode == 401) { fbIdToken = ""; }
+    if (putCode == 401) { fbIdToken = ""; fbTokenTime = 0; }
     https.end();
     if (putCode == 200) {
       flushCloudHistory(baseDevPath, authQ);
@@ -3556,7 +3964,7 @@ void processPendingCloudActions() {
       if (np.length() > 0) webPass = np;
       if (nas.length() > 0 && nas != apSSID) { apSSID = nas; apChg = true; }
       if (nap.length() >= 8 && nap != apPASS) { apPASS = nap; apChg = true; }
-      if (ndev.length() >= 3) { deviceId = sanitizeDeviceId(ndev); }
+      if (ndev.length() >= 3) { String _sd = sanitizeDeviceId(ndev); if (_sd != deviceId) { deviceId = _sd; invalidateHistProxyCacheLocked(); } }
       xSemaphoreGive(stateMutex);
       saveSettings();
       if (apChg) startSoftAPSafe();
@@ -4106,7 +4514,7 @@ void runAutomationEngine() {
           String _tMsg = String(_testOpt ? "Test OK: " : "Test Alert: ") + "pH " + String(currentPH, 2) + " | EC " + String(currentEC, 2) + " (" + String(curPPM) + " PPM)";
           if (ecDoseCycleCount > 0 || phDoseCycleCount > 0) _tMsg += " [ECx" + String(ecDoseCycleCount) + " pHx" + String(phDoseCycleCount) + "]";
           queueCloudEvent(_testOpt ? "TEST_OK" : "TEST_WARN", _testOpt ? "ok" : "warn", _tMsg, false, false, false, true);
-          pendingCloudTestLog = true;
+          if (!SIMULATE_SENSORS) pendingCloudTestLog = true;
           ecDoseCycleCount = 0;
           phDoseCycleCount = 0;
           currentTestPhase = PHASE_EC;
@@ -4231,7 +4639,10 @@ void runAutomationEngine() {
 
 // ===================== 7. CORE 0 BACKGROUND CLOUD & TELEGRAM TASK ========================
 void cloudTaskLoop(void * parameter) {
-  vTaskDelay(pdMS_TO_TICKS(5000));
+  const unsigned long SYNC_INTERVAL_MS = 5000UL;
+  unsigned long lastCloudSyncMs = 0;
+  bool firstCloudSyncDone = false;
+  ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(3500));
 
   for (;;) {
     if (otaInProgress || voiceUploading) {
@@ -4240,47 +4651,76 @@ void cloudTaskLoop(void * parameter) {
     }
 
     if (!isLicensed) {
-      vTaskDelay(pdMS_TO_TICKS(2000));
+      ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2000));
       continue;
     }
 
-    // Batch milestones run even offline (triggers offline voice alerts if clock is synced)
+    // Milestones, daily rollup sampling, and NVS persistence ALL run even while 100% offline
     checkBatchMilestones();
+    tickDailyRollupSampler();
+    if (pendingSaveRollup) {
+      pendingSaveRollup = false;
+      saveDailyRollup();
+    }
 
     // Strict offline guard: skip all HTTP/TLS sockets when router is not connected
     if (!hasValidWifiSta()) {
-      vTaskDelay(pdMS_TO_TICKS(2500));
+      if (histReqPending && xSemaphoreTake(stateMutex, pdMS_TO_TICKS(30)) == pdTRUE) {
+        histReqPending = false;
+        xSemaphoreGive(stateMutex);
+      }
+      ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2500));
       continue;
     }
 
-    for (int k = 0; k < TG_QUEUE_SIZE; k++) {
-      String msgToSend = "";
-      if (xSemaphoreTake(tgMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-        if (tgQueueCount > 0) {
-          msgToSend = tgQueue[tgQueueHead];
-          tgQueue[tgQueueHead] = "";
-          tgQueueHead = (tgQueueHead + 1) % TG_QUEUE_SIZE;
-          tgQueueCount--;
+    // Service local UI /api/history proxy immediately (<5ms wakeup via xTaskNotifyGive)
+    if (histReqPending && !otaInProgress && !voiceUploading && hasValidWifiSta()) {
+      serviceHistoryProxyRequest();
+    }
+
+    unsigned long nowMs = millis();
+    if (!firstCloudSyncDone || (nowMs - lastCloudSyncMs >= SYNC_INTERVAL_MS)) {
+      for (int k = 0; k < TG_QUEUE_SIZE; k++) {
+        String msgToSend = "";
+        if (xSemaphoreTake(tgMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+          if (tgQueueCount > 0) {
+            msgToSend = tgQueue[tgQueueHead];
+            tgQueue[tgQueueHead] = "";
+            tgQueueHead = (tgQueueHead + 1) % TG_QUEUE_SIZE;
+            tgQueueCount--;
+          }
+          xSemaphoreGive(tgMutex);
         }
-        xSemaphoreGive(tgMutex);
+        if (msgToSend.length() == 0) break;
+        if (otaInProgress || voiceUploading || !hasValidWifiSta()) {
+          queueTelegramRaw(msgToSend);
+          break;
+        }
+        sendTelegramAlertNow(msgToSend);
       }
-      if (msgToSend.length() == 0) break;
-      if (otaInProgress || voiceUploading || !hasValidWifiSta()) {
-        queueTelegramRaw(msgToSend);
-        break;
+
+      if (pendingTgReport && !otaInProgress && !voiceUploading && hasValidWifiSta()) {
+        pendingTgReport = false;
+        sendTelegramAlertNow(generateAIStatusReport());
       }
-      sendTelegramAlertNow(msgToSend);
+
+      if (!otaInProgress && !voiceUploading && hasValidWifiSta()) checkTelegramMessages();
+      if (!otaInProgress && !voiceUploading && hasValidWifiSta()) syncWithCloud();
+
+      lastCloudSyncMs = millis();
+      firstCloudSyncDone = true;
+
+      // Catch any /api/history tap that arrived during the sync cycle
+      if (histReqPending && !otaInProgress && !voiceUploading && hasValidWifiSta()) {
+        serviceHistoryProxyRequest();
+      }
     }
 
-    if (pendingTgReport && !otaInProgress && !voiceUploading && hasValidWifiSta()) {
-      pendingTgReport = false;
-      sendTelegramAlertNow(generateAIStatusReport());
+    if (!histReqPending) {
+      unsigned long elapsed = millis() - lastCloudSyncMs;
+      unsigned long waitMs = (elapsed >= SYNC_INTERVAL_MS) ? 50UL : (SYNC_INTERVAL_MS - elapsed);
+      ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(waitMs));
     }
-
-    if (!otaInProgress && !voiceUploading && hasValidWifiSta()) checkTelegramMessages();
-    if (!otaInProgress && !voiceUploading && hasValidWifiSta()) syncWithCloud();
-
-    vTaskDelay(pdMS_TO_TICKS(5000));
   }
 }
 // ===================== END OF PART 4 OF 7 =====================
@@ -4293,7 +4733,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <meta name="theme-color" content="#020c06">
-<title>SmartHydro Pro v11.3 S3 | Commercial Hydroponic Telemetry</title>
+<title>SmartHydro Pro v11.3.1 S3 | Commercial Hydroponic Telemetry</title>
 <style>
 :root{--bg-deep:#020c06;--neon-green:#10b981;--neon-bright:#22c55e;--neon-lime:#4ade80;--neon-cyan:#06b6d4;--neon-amber:#f59e0b;--neon-purple:#a855f7;--neon-red:#ef4444;--text-main:#f8fafc;--text-sub:#cbd5e1;--text-muted:#94a3b8;--border-glass:rgba(52,211,153,.38);--radius-xl:22px;--radius-lg:18px;--safe-bottom:env(safe-area-inset-bottom,0px)}
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
@@ -4431,9 +4871,9 @@ th{color:#6ee7b7;font-size:.68rem;text-transform:uppercase;background:rgba(6,32,
 .page{display:none}
 .page.active{display:block}
 .bottom-nav{position:fixed;bottom:0;left:0;width:100%;height:calc(68px + var(--safe-bottom));padding-bottom:var(--safe-bottom);background:linear-gradient(180deg,rgba(6,28,16,.95) 0%,rgba(2,12,7,.99) 100%);backdrop-filter:blur(18px);border-top:1.5px solid rgba(52,211,153,.48);display:flex;justify-content:space-around;align-items:center;z-index:100}
-@media(min-width:768px){.bottom-nav{left:50%;transform:translateX(-50%);bottom:16px;width:520px;height:66px;padding-bottom:0;border-radius:999px;border:1.5px solid rgba(74,222,128,.55)}}
-.nav-tab{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;color:#94a3b8;font-size:.7rem;font-weight:700;cursor:pointer;height:100%;position:relative}
-.nav-tab svg{width:22px;height:22px;stroke:currentColor;fill:none;stroke-width:2}
+@media(min-width:768px){.bottom-nav{left:50%;transform:translateX(-50%);bottom:16px;width:600px;height:66px;padding-bottom:0;border-radius:999px;border:1.5px solid rgba(74,222,128,.55)}}
+.nav-tab{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;color:#94a3b8;font-size:.63rem;font-weight:700;cursor:pointer;height:100%;position:relative;white-space:nowrap;padding:0 2px}
+.nav-tab svg{width:20px;height:20px;stroke:currentColor;fill:none;stroke-width:2}
 .nav-tab.active{color:#4ade80;font-weight:800}
 .nav-tab.active::before{content:'';position:absolute;top:0;width:44px;height:3px;background:#4ade80;border-radius:99px}
 #loginOverlay{position:fixed;inset:0;background:rgba(2,12,6,.96);backdrop-filter:blur(14px);z-index:9999;display:flex;align-items:center;justify-content:center;padding:20px}
@@ -4554,6 +4994,63 @@ th{color:#6ee7b7;font-size:.68rem;text-transform:uppercase;background:rgba(6,32,
 .login-card.shake{animation:shShake .42s ease both!important;border-color:#f87171!important}
 @keyframes shShake{0%,100%{transform:translateX(0)}18%,54%{transform:translateX(-8px)}36%,72%{transform:translateX(8px)}86%{transform:translateX(-4px)}}
 .bi-progress-bar{transition:width .72s cubic-bezier(.22,1,.36,1)}
+/* ===== CLOUD & LOCAL RECORDS + LETTUCE ANALYTICS (v11.3.1 — ZERO FLICKER) ===== */
+.rec-toolbar{display:flex;flex-direction:column;gap:9px;margin-bottom:12px}
+.rec-seg{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px;padding:4px;border-radius:14px;background:rgba(2,15,9,.9);border:1px solid rgba(52,211,153,.34)}
+.rec-seg button{border:none;border-radius:10px;padding:8px 4px;background:transparent;color:#94a3b8;font-size:.73rem;font-weight:800;cursor:pointer;transition:background .16s ease,color .16s ease}
+.rec-seg button.active{background:linear-gradient(135deg,#10b981 0%,#06b6d4 100%);color:#022c22;box-shadow:0 4px 12px rgba(16,185,129,.28)}
+.rec-nav-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.rec-step-btn{width:36px;height:36px;border-radius:10px;border:1px solid rgba(52,211,153,.4);background:rgba(4,24,14,.92);color:#e2e8f0;font-size:.9rem;font-weight:800;cursor:pointer;flex-shrink:0}
+.rec-step-btn:active{transform:scale(.94)}
+.rec-picker-wrap{flex:1;min-width:140px}
+.rec-picker-wrap input,.rec-picker-wrap select{width:100%;height:36px;padding:0 10px;border-radius:10px;background:rgba(3,18,12,.92);border:1px solid rgba(56,189,248,.45);color:#fff;color-scheme:dark;font-size:.78rem;font-weight:800;text-align:center}
+.rec-act-btn{height:36px;padding:0 11px;border-radius:10px;border:1px solid rgba(56,189,248,.45);background:rgba(6,40,56,.82);color:#bae6fd;font-size:.72rem;font-weight:800;cursor:pointer;white-space:nowrap}
+.rec-act-btn.green{border-color:rgba(74,222,128,.55);background:rgba(6,64,42,.82);color:#bbf7d0}
+.rec-act-btn:active{transform:scale(.95)}
+.rec-period-lbl{font-size:.74rem;color:#a7f3d0;font-weight:700;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding:0 2px}
+.rec-notice{display:none;padding:10px 12px;border-radius:13px;background:rgba(42,26,6,.88);border:1px solid rgba(251,191,36,.58);color:#fde68a;font-size:.74rem;line-height:1.4;margin-bottom:12px;font-weight:600}
+.rec-notice.err{background:rgba(46,12,12,.86);border-color:rgba(248,113,113,.6);color:#fecaca}
+.rec-notice.info{background:rgba(6,32,48,.86);border-color:rgba(56,189,248,.55);color:#bae6fd}
+.rec-csv-box{display:none;margin-bottom:12px;padding:10px;border-radius:12px;background:rgba(2,14,10,.92);border:1px solid rgba(74,222,128,.45)}
+.rec-csv-box textarea{width:100%;height:92px;margin:6px 0;padding:7px;border-radius:8px;background:rgba(2,10,6,.95);border:1px solid rgba(52,211,153,.3);color:#e2e8f0;font-family:monospace;font-size:.66rem;resize:vertical}
+.rec-kpi-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:12px}
+@media(min-width:860px){.rec-kpi-grid{grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}}
+.rec-kpi{border-radius:16px;padding:11px 12px;background:linear-gradient(145deg,rgba(6,34,22,.9),rgba(3,18,12,.92));border:1.4px solid rgba(52,211,153,.42)}
+.rec-kpi.cyan{border-color:rgba(34,211,238,.55);background:linear-gradient(145deg,rgba(8,36,50,.9),rgba(4,22,32,.92))}
+.rec-kpi.amber{border-color:rgba(251,191,36,.52);background:linear-gradient(145deg,rgba(42,26,8,.9),rgba(24,14,4,.92))}
+.rec-kpi.purple{border-color:rgba(192,132,252,.52);background:linear-gradient(145deg,rgba(30,16,48,.9),rgba(18,10,30,.92))}
+.rec-kpi-top{display:flex;justify-content:space-between;align-items:center;gap:4px;font-size:.69rem;color:#cbd5e1;font-weight:700;margin-bottom:4px}
+.rec-kpi-val{font-size:1.38rem;font-weight:800;color:#fff;letter-spacing:-.03em;line-height:1.1}
+.rec-kpi-sub{font-size:.66rem;color:#94a3b8;font-weight:700;margin-top:4px}
+.rec-stats-strip{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;margin-bottom:4px}
+@media(min-width:720px){.rec-stats-strip{grid-template-columns:repeat(6,minmax(0,1fr))}}
+.rec-stat-chip{padding:7px 8px;border-radius:11px;background:rgba(3,19,12,.86);border:1px solid rgba(52,211,153,.28);text-align:center}
+.rec-stat-chip .v{font-size:.9rem;font-weight:800;color:#fff;display:block;line-height:1.15}
+.rec-stat-chip .k{font-size:.6rem;color:#94a3b8;font-weight:700;display:block;margin-top:2px}
+.rec-metric-toggle{display:inline-flex;gap:4px;padding:3px;border-radius:10px;background:rgba(2,14,8,.9);border:1px solid rgba(52,211,153,.3)}
+.rec-metric-toggle button{border:none;border-radius:7px;padding:4px 9px;background:transparent;color:#94a3b8;font-size:.67rem;font-weight:800;cursor:pointer}
+.rec-metric-toggle button.active{background:rgba(16,185,129,.28);color:#86efac;border:1px solid rgba(74,222,128,.55)}
+.rec-canvas-wrap{position:relative;width:100%;height:220px;margin-top:6px;border-radius:12px;background:rgba(2,12,7,.78);border:1px solid rgba(52,211,153,.22);overflow:hidden}
+.rec-canvas-wrap canvas{width:100%;height:100%;display:block;touch-action:pan-y}
+.rec-chart-tip{min-height:20px;margin-top:6px;font-size:.7rem;color:#bae6fd;font-weight:700;text-align:center}
+.rec-insight-list{display:flex;flex-direction:column;gap:7px;margin-top:8px}
+.rec-ins{padding:9px 11px;border-radius:12px;background:rgba(3,20,12,.84);border:1px solid rgba(52,211,153,.32);font-size:.74rem;color:#e2e8f0;line-height:1.4}
+.rec-ins.warn{background:rgba(42,26,6,.76);border-color:rgba(251,191,36,.52);color:#fef3c7}
+.rec-ins.err{background:rgba(46,12,12,.76);border-color:rgba(248,113,113,.55);color:#fee2e2}
+.rec-filter-row{display:flex;gap:5px;flex-wrap:wrap;margin:6px 0 10px 0}
+.rec-flt{padding:4px 9px;border-radius:999px;border:1px solid rgba(52,211,153,.32);background:rgba(3,18,12,.85);color:#cbd5e1;font-size:.66rem;font-weight:800;cursor:pointer}
+.rec-flt.active{background:rgba(16,185,129,.3);border-color:#4ade80;color:#dcfce7}
+.rec-evt-list{display:flex;flex-direction:column;gap:7px;max-height:380px;overflow-y:auto;padding-right:2px}
+.rec-evt{display:flex;align-items:flex-start;gap:9px;padding:9px 10px;border-radius:12px;background:rgba(3,18,12,.85);border:1px solid rgba(52,211,153,.24)}
+.rec-evt.warn{border-color:rgba(251,191,36,.45)}
+.rec-evt.err{border-color:rgba(248,113,113,.52);background:rgba(38,10,10,.78)}
+.rec-evt.ok{border-color:rgba(74,222,128,.45)}
+.rec-evt-tm{font-size:.66rem;font-weight:800;color:#7dd3fc;min-width:58px;flex-shrink:0;padding-top:1px}
+.rec-evt-body{flex:1;min-width:0}
+.rec-evt-msg{font-size:.75rem;font-weight:700;color:#f1f5f9;line-height:1.35;word-break:break-word}
+.rec-evt-meta{font-size:.64rem;color:#94a3b8;font-weight:700;margin-top:3px;display:flex;gap:8px;flex-wrap:wrap}
+.rec-tbl-row{cursor:pointer}
+.rec-tbl-row:hover td{background:rgba(16,185,129,.12)}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}}
 </style>
 </head>
@@ -4563,7 +5060,7 @@ th{color:#6ee7b7;font-size:.68rem;text-transform:uppercase;background:rgba(6,32,
   <div class="login-card">
     <div style="font-size:2.4rem;margin-bottom:6px;">🌱</div>
     <h2 style="font-size:1.25rem;font-weight:800;color:#fff;margin-bottom:3px;">SmartHydro Pro</h2>
-    <p style="font-size:0.72rem;color:#6ee7b7;margin-bottom:20px;font-weight:700;letter-spacing:0.6px;">ESP32-S3 COMMERCIAL v11.1</p>
+    <p style="font-size:0.72rem;color:#6ee7b7;margin-bottom:20px;font-weight:700;letter-spacing:0.6px;">ESP32-S3 COMMERCIAL v11.3.1</p>
     <div class="fg" style="text-align:left;margin-bottom:12px;"><label for="lUser">Admin Username</label><input type="text" id="lUser" placeholder="admin" autocomplete="username" onkeydown="if(event.key==='Enter')doLogin()"></div>
     <div class="fg" style="text-align:left;margin-bottom:18px;"><label for="lPass">Password</label><input type="password" id="lPass" placeholder="••••••••" autocomplete="current-password" onkeydown="if(event.key==='Enter')doLogin()"></div>
     <button class="btn-neon" onclick="doLogin()">Unlock Smart System</button>
@@ -4673,7 +5170,7 @@ th{color:#6ee7b7;font-size:.68rem;text-transform:uppercase;background:rgba(6,32,
 
       <div class="glass-panel">
         <div>
-          <div class="panel-head"><div class="panel-title"><span style="color:#38bdf8;">📊</span><span>Live Telemetry Trend</span></div><button class="view-btn tnum" id="uptimeText" onclick="switchTab('timers')">Calibrate & Timers →</button></div>
+          <div class="panel-head" style="flex-wrap:wrap;gap:6px;"><div class="panel-title"><span style="color:#38bdf8;">📊</span><span>Live Telemetry Trend</span></div><div style="display:flex;gap:6px;align-items:center;"><button type="button" class="view-btn" onclick="switchTab('records')">☁️ Records →</button><button type="button" class="view-btn tnum" id="uptimeText" onclick="switchTab('timers')">AI &amp; Cal →</button></div></div>
           <div class="legend-row">
             <div class="leg-item"><span class="leg-dot" style="background:#38bdf8;"></span>pH</div>
             <div class="leg-item"><span class="leg-dot" style="background:#4ade80;"></span>EC</div>
@@ -4686,6 +5183,138 @@ th{color:#6ee7b7;font-size:.68rem;text-transform:uppercase;background:rgba(6,32,
       </div>
     </div>
   </main>
+
+  <section id="page-records" class="page">
+    <div class="glass-panel" style="margin-bottom:12px;">
+      <div class="panel-head" style="flex-wrap:wrap;gap:6px;">
+        <div class="panel-title">☁️ Cloud &amp; Local Records</div>
+        <span class="t-badge tnum" id="recSyncBadge">READY</span>
+      </div>
+      <div class="rec-toolbar">
+        <div class="rec-seg" role="tablist" aria-label="Record period">
+          <button type="button" id="recMode-day" class="active" onclick="setRecMode('day')">Day</button>
+          <button type="button" id="recMode-week" onclick="setRecMode('week')">Week</button>
+          <button type="button" id="recMode-month" onclick="setRecMode('month')">Month</button>
+          <button type="button" id="recMode-all" onclick="setRecMode('all')">All Months</button>
+        </div>
+        <div class="rec-nav-row" id="recNavRow">
+          <button type="button" class="rec-step-btn" id="recPrevBtn" onclick="stepRecPeriod(-1)" title="Previous">◀</button>
+          <div class="rec-picker-wrap">
+            <input type="date" id="recDateInput" onchange="onRecDatePick()" style="display:block;">
+            <select id="recMonthSelect" onchange="onRecMonthPick()" style="display:none;"></select>
+            <div id="recAllLabel" style="display:none;height:36px;line-height:36px;text-align:center;font-size:.78rem;font-weight:800;color:#bae6fd;background:rgba(3,18,12,.92);border:1px solid rgba(56,189,248,.45);border-radius:10px;">All Saved Months</div>
+          </div>
+          <button type="button" class="rec-step-btn" id="recNextBtn" onclick="stepRecPeriod(1)" title="Next">▶</button>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+          <button type="button" class="rec-act-btn" onclick="loadRecordsView(true)" title="Reload via ESP32">🔄 Sync from Cloud</button>
+          <button type="button" class="rec-act-btn green" onclick="exportRecordsCsv()" title="Download CSV for Excel">📥 Export CSV (Excel)</button>
+        </div>
+        <div class="rec-period-lbl">
+          <span id="recPeriodTitle" class="tnum">Loading records...</span>
+          <span id="recSampleMeta" class="tnum" style="color:#7dd3fc;">--</span>
+        </div>
+      </div>
+      <div id="recNoticeBox" class="rec-notice"></div>
+      <div id="recCsvBox" class="rec-csv-box">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:.71rem;font-weight:800;color:#86efac;">
+          <span id="recCsvHint">📋 CSV Copy (para sa Captive Portal)</span>
+          <button type="button" onclick="document.getElementById('recCsvBox').style.display='none'" style="background:none;border:none;color:#cbd5e1;font-weight:800;cursor:pointer;">✕</button>
+        </div>
+        <textarea id="recCsvText" readonly></textarea>
+        <button type="button" class="rec-act-btn green" style="width:100%;" onclick="copyRecCsvFallback()">📋 Copy CSV Text</button>
+      </div>
+
+      <div class="rec-kpi-grid">
+        <div class="rec-kpi cyan">
+          <div class="rec-kpi-top"><span>💧 Avg pH</span><span class="t-badge" id="rkPhBadge">--</span></div>
+          <div class="rec-kpi-val tnum" id="rkPhVal">--</div>
+          <div class="rec-kpi-sub tnum" id="rkPhSub">Min -- • Max --</div>
+        </div>
+        <div class="rec-kpi">
+          <div class="rec-kpi-top"><span>🌿 Avg EC</span><span class="t-badge" id="rkEcBadge">--</span></div>
+          <div class="rec-kpi-val tnum" id="rkEcVal">--</div>
+          <div class="rec-kpi-sub tnum" id="rkEcSub">-- PPM • Min --</div>
+        </div>
+        <div class="rec-kpi amber">
+          <div class="rec-kpi-top"><span>🌡️ Avg Temp</span><span class="t-badge" id="rkTempBadge">--</span></div>
+          <div class="rec-kpi-val tnum" id="rkTempVal">--</div>
+          <div class="rec-kpi-sub tnum" id="rkTempSub">Min -- • Max --</div>
+        </div>
+        <div class="rec-kpi purple">
+          <div class="rec-kpi-top"><span>💨 Avg Hum</span><span class="t-badge" id="rkHumBadge">--</span></div>
+          <div class="rec-kpi-val tnum" id="rkHumVal">--</div>
+          <div class="rec-kpi-sub tnum" id="rkHumSub">Min -- • Max --</div>
+        </div>
+      </div>
+
+      <div class="rec-stats-strip tnum">
+        <div class="rec-stat-chip"><span class="v" id="rsOkPct" style="color:#4ade80;">--%</span><span class="k">🎯 In-Target</span></div>
+        <div class="rec-stat-chip"><span class="v" id="rsTests" style="color:#38bdf8;">0</span><span class="k">🧪 Auto Tests</span></div>
+        <div class="rec-stat-chip"><span class="v" id="rsDEc" style="color:#86efac;">0</span><span class="k">⚡ Nut A/B</span></div>
+        <div class="rec-stat-chip"><span class="v" id="rsDPhU" style="color:#fde68a;">0</span><span class="k">⬆️ pH UP</span></div>
+        <div class="rec-stat-chip"><span class="v" id="rsDPhD" style="color:#fca5a5;">0</span><span class="k">⬇️ pH DOWN</span></div>
+        <div class="rec-stat-chip"><span class="v" id="rsLowW" style="color:#f87171;">0</span><span class="k">🛡️ Low Water</span></div>
+      </div>
+    </div>
+
+    <div class="glass-panel" style="margin-bottom:12px;">
+      <div class="panel-head" style="flex-wrap:wrap;gap:6px;">
+        <div class="panel-title">📈 Average Trend &amp; Target Band</div>
+        <div class="rec-metric-toggle">
+          <button type="button" id="recMet-water" class="active" onclick="setRecMetric('water')">pH &amp; EC</button>
+          <button type="button" id="recMet-climate" onclick="setRecMetric('climate')">Temp &amp; RH</button>
+        </div>
+      </div>
+      <div class="legend-row" id="recLegendRow">
+        <div class="leg-item"><span class="leg-dot" style="background:#38bdf8;"></span>pH (Left)</div>
+        <div class="leg-item"><span class="leg-dot" style="background:#4ade80;"></span>EC mS/cm (Right)</div>
+        <div class="leg-item"><span class="leg-dot" style="background:rgba(56,189,248,.32);border:1px dashed #38bdf8;"></span>pH Target Band</div>
+      </div>
+      <div class="rec-canvas-wrap"><canvas id="recCanvas"></canvas></div>
+      <div class="rec-chart-tip tnum" id="recChartTip">I-tap o i-drag sa graph para makita ang eksaktong reading.</div>
+    </div>
+
+    <div class="page-grid-2">
+      <div class="glass-panel" style="margin-bottom:12px;">
+        <div class="panel-head"><div class="panel-title">🥬 Lettuce Propagation Insight</div><span class="t-badge" id="recScoreBadge">--</span></div>
+        <p class="panel-desc" style="margin-bottom:6px;">Awtomatikong gabay kung saan mag-a-adjust base sa average pH, EC, Temp, Humidity, at dalas ng dosing sa napiling period:</p>
+        <div class="rec-insight-list" id="recInsightList"></div>
+      </div>
+
+      <div class="glass-panel" id="recBreakdownPanel" style="margin-bottom:12px;display:none;">
+        <div class="panel-head"><div class="panel-title" id="recBreakTitle">📅 Daily Breakdown</div><span class="t-badge">TAP ROW TO OPEN</span></div>
+        <div class="table-wrap" style="max-height:360px;overflow-y:auto;">
+          <table>
+            <thead><tr><th>Date</th><th>Avg pH</th><th>Avg EC</th><th>Temp</th><th>Doses</th><th>OK%</th></tr></thead>
+            <tbody id="recBreakTbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="glass-panel" id="recEventsPanel" style="margin-bottom:12px;">
+        <div class="panel-head"><div class="panel-title">📝 Mga Ganap (Activity Log)</div><span class="t-badge tnum" id="recEvtCount">0</span></div>
+        <div class="rec-filter-row">
+          <button type="button" class="rec-flt active" onclick="setRecEvtFilter('ALL',this)">All</button>
+          <button type="button" class="rec-flt" onclick="setRecEvtFilter('TEST',this)">Tests</button>
+          <button type="button" class="rec-flt" onclick="setRecEvtFilter('DOSE',this)">Dosing</button>
+          <button type="button" class="rec-flt" onclick="setRecEvtFilter('CLIM',this)">Climate</button>
+          <button type="button" class="rec-flt" onclick="setRecEvtFilter('SAFE',this)">Safety</button>
+          <button type="button" class="rec-flt" onclick="setRecEvtFilter('MAN',this)">Manual</button>
+        </div>
+        <div class="rec-evt-list" id="recEvtList"></div>
+        <details style="margin-top:10px;padding:8px 10px;border-radius:11px;background:rgba(2,14,8,.82);border:1px solid rgba(52,211,153,.24);">
+          <summary style="cursor:pointer;font-size:.72rem;font-weight:800;color:#7dd3fc;">🔎 View Timestamped Sensor Readings (<span id="recRawCount">0</span>)</summary>
+          <div class="table-wrap" style="max-height:240px;overflow-y:auto;margin-top:8px;">
+            <table>
+              <thead><tr><th>Time</th><th>Type</th><th>pH</th><th>EC (PPM)</th><th>Temp</th><th>RH</th></tr></thead>
+              <tbody id="recRawTbody"></tbody>
+            </table>
+          </div>
+        </details>
+      </div>
+    </div>
+  </section>
 
   <section id="page-timers" class="page">
     <div class="page-grid-2">
@@ -4805,6 +5434,7 @@ th{color:#6ee7b7;font-size:.68rem;text-transform:uppercase;background:rgba(6,32,
         <div class="bi-row"><span class="bi-lbl">🥬 Harvest Start (Day 30):</span><span class="bi-val tnum" style="color:#4ade80;" id="biHarv30">--</span></div>
         <div class="bi-row"><span class="bi-lbl">🏆 Full Harvest (Day 35):</span><span class="bi-val tnum" style="color:#fde68a;" id="biHarv35">--</span></div>
         <div class="bi-row"><span class="bi-lbl">⏳ Current Stage:</span><span class="bi-val" id="biStatus">--</span></div>
+        <button type="button" class="btn-neon btn-cyan" style="margin-top:10px;font-size:.76rem;" onclick="openInspectedBatchHistory()">📊 View Sowing Month in Records</button>
       </div>
 
       <div class="table-wrap">
@@ -4822,7 +5452,8 @@ th{color:#6ee7b7;font-size:.68rem;text-transform:uppercase;background:rgba(6,32,
         <div class="glass-panel" style="margin-bottom:14px;">
           <div class="panel-head"><div class="panel-title">🔐 Unit Device ID, Admin & AP Hotspot</div></div>
           <p class="panel-desc">Active Firebase Path: <code id="lblFbPath" style="color:#7dd3fc;">/SmartHydro/devices/HS_---</code></p>
-          <div id="localTodayRecBox" class="tnum" style="padding:9px 11px;border-radius:11px;background:rgba(3,18,12,.85);border:1px solid rgba(56,189,248,.35);font-size:.73rem;color:#cbd5e1;margin-bottom:10px;line-height:1.45;">☁️ <b>Today (Local Rollup):</b> Waiting...<br><span style="color:#94a3b8;font-size:.68rem;">Buksan ang Online Android App → <b>Records</b> tab para sa full Day/Week/Month history at previous months.</span></div>
+          <div id="localTodayRecBox" class="tnum" style="padding:9px 11px;border-radius:11px;background:rgba(3,18,12,.85);border:1px solid rgba(56,189,248,.35);font-size:.73rem;color:#cbd5e1;margin-bottom:8px;line-height:1.45;">☁️ <b>Today (Local Rollup):</b> Waiting...</div>
+          <button type="button" class="btn-neon btn-cyan" style="margin:0 0 10px 0;font-size:.75rem;" onclick="switchTab('records')">📊 Open Full Records →</button>
           <div class="fg" style="margin-bottom:10px;"><label>Unique Unit Device ID (Commercial Multi-Client)</label><input type="text" id="inDevId" placeholder="HS_FARM01"></div>
           <div class="row"><div class="fg"><label>Admin Username</label><input type="text" id="inWebUser"></div><div class="fg"><label>New Admin Password</label><input type="password" id="inWebPass" placeholder="Blank = keep current"></div></div>
           <div class="row"><div class="fg"><label>Hotspot AP SSID</label><input type="text" id="inApSsid"></div><div class="fg"><label>New AP Password (8+ chars)</label><input type="password" id="inApPass" placeholder="Blank = keep current"></div></div>
@@ -4919,7 +5550,8 @@ th{color:#6ee7b7;font-size:.68rem;text-transform:uppercase;background:rgba(6,32,
 
 <nav class="bottom-nav">
   <div class="nav-tab active" id="nav-dash" onclick="switchTab('dash')"><svg viewBox="0 0 24 24"><path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1v-9.5z"/></svg><span>Dashboard</span></div>
-  <div class="nav-tab" id="nav-timers" onclick="switchTab('timers')"><svg viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg><span>Trends & AI</span></div>
+  <div class="nav-tab" id="nav-records" onclick="switchTab('records')"><svg viewBox="0 0 24 24"><path d="M3 3v18h18"/><rect x="7" y="10" width="3" height="7" rx="1"/><rect x="12" y="6" width="3" height="11" rx="1"/><rect x="17" y="13" width="3" height="4" rx="1"/></svg><span>Records</span></div>
+  <div class="nav-tab" id="nav-timers" onclick="switchTab('timers')"><svg viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg><span>AI &amp; Cal</span></div>
   <div class="nav-tab" id="nav-crop" onclick="switchTab('crop')"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg><span>Calendar</span></div>
   <div class="nav-tab" id="nav-net" onclick="switchTab('net')"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg><span>Settings</span></div>
 </nav>
@@ -5007,6 +5639,7 @@ function doLogin(){
 }
 function lockSession(){
   sessionStorage.removeItem('hs_tok');
+  if(typeof clearRecordsCache==='function')clearRecordsCache();
   document.getElementById('lPass').value='';
   const lic=document.getElementById('licenseOverlay');if(lic)lic.style.display='none';
   document.getElementById('loginOverlay').style.display='flex';
@@ -5019,6 +5652,7 @@ function switchTab(id){
   document.getElementById('nav-'+id).classList.add('active');
   window.scrollTo({top:0,behavior:'smooth'});
   if(id==='dash')setTimeout(drawChart,50);
+  if(id==='records'){clearTimeout(window.__SH_REC_TIMER__);window.__SH_REC_TIMER__=setTimeout(()=>loadRecordsView(false),20);}
   if(id==='net')loadVoiceFiles();
 }
 function setBtn(id,on,lk){const e=document.getElementById(id);if(!e)return;e.classList.toggle('on',on);e.classList.toggle('locked',lk&&!on);}
@@ -5063,14 +5697,14 @@ function drawChart(){
 }
 window.addEventListener('resize',()=>drawChart());
 
-function inspectBatch(idx){const b=cachedBatches.find(x=>x.id===idx);if(!b)return;const s=Number(b.sown),now=Math.floor(Date.now()/1000),days=Math.max(0,Math.floor((now-s)/86400)),pct=Math.min(100,Math.max(4,Math.round((days/35)*100)));let st=days<14?`Day ${days}/35 — Seedling (Transplant in ${14-days}d)`:(days<30?`Day ${days}/35 — Grow Box (Harvest in ${30-days}d)`:(days<=35?`Day ${days}/35 — HARVEST WINDOW!`:`Day ${days} — Completed`));document.getElementById('biTitle').innerText=`🔍 BATCH [${b.code}]`;document.getElementById('biCrop').innerText=`${b.code} — ${b.crop}`;document.getElementById('biQty').innerText=`${b.qty} pcs`;document.getElementById('biSown').innerText=fmtFullDate(s,true);document.getElementById('biTrans').innerText=fmtFullDate(s+1209600,true);document.getElementById('biHarv30').innerText=fmtFullDate(s+2592000,false);document.getElementById('biHarv35').innerText=fmtFullDate(s+3024000,false);document.getElementById('biStatus').innerText=st;document.getElementById('biProgBar').style.width=pct+'%';document.getElementById('batchInspector').style.display='block';}
+function inspectBatch(idx){const b=cachedBatches.find(x=>x.id===idx);if(!b)return;window.__SH_INSPECTED_BATCH__=b;const s=Number(b.sown),now=Math.floor(Date.now()/1000),days=Math.max(0,Math.floor((now-s)/86400)),pct=Math.min(100,Math.max(4,Math.round((days/35)*100)));let st=days<14?`Day ${days}/35 — Seedling (Transplant in ${14-days}d)`:(days<30?`Day ${days}/35 — Grow Box (Harvest in ${30-days}d)`:(days<=35?`Day ${days}/35 — HARVEST WINDOW!`:`Day ${days} — Completed`));document.getElementById('biTitle').innerText=`🔍 BATCH [${b.code}]`;document.getElementById('biCrop').innerText=`${b.code} — ${b.crop}`;document.getElementById('biQty').innerText=`${b.qty} pcs`;document.getElementById('biSown').innerText=fmtFullDate(s,true);document.getElementById('biTrans').innerText=fmtFullDate(s+1209600,true);document.getElementById('biHarv30').innerText=fmtFullDate(s+2592000,false);document.getElementById('biHarv35').innerText=fmtFullDate(s+3024000,false);document.getElementById('biStatus').innerText=st;document.getElementById('biProgBar').style.width=pct+'%';document.getElementById('batchInspector').style.display='block';}
 function loadBatches(){api('/api/batches').then(r=>r.json()).then(d=>{cachedBatches=Array.isArray(d)?d:[];const tb=document.getElementById('batchTbody');if(!cachedBatches.length){tb.innerHTML='<tr><td colspan="5" style="text-align:center;padding:18px;color:#94a3b8;">No active crop batches logged yet.</td></tr>';return;}let h='',now=Math.floor(Date.now()/1000);cachedBatches.forEach(b=>{const days=Math.max(0,Math.floor((now-Number(b.sown||0))/86400)),st=days<14?'Transplant '+(14-days)+'d':(days<30?'Harvest '+(30-days)+'d':'HARVEST NOW'),cls=days>=30?'t-badge warn':'t-badge';const bid=Number(b.id)||0;h+=`<tr><td><button type="button" class="code-link" onclick="inspectBatch(${bid})">🔍 ${escHtml(b.code)}</button></td><td style="font-weight:700;">${escHtml(b.crop)}</td><td class="tnum">${Number(b.qty)||0}</td><td><span class="${cls} tnum">${st}</span></td><td style="text-align:right;"><button type="button" class="del-btn" onclick="delBatch(${bid})">✕</button></td></tr>`;});tb.innerHTML=h;const bi=document.getElementById('batchInspector');if(cachedBatches.length&&bi&&bi.style.display!=='block')inspectBatch(cachedBatches[cachedBatches.length-1].id);}).catch(()=>{});}
 function addBatch(){const c=document.getElementById('bCode').value.trim(),cr=document.getElementById('bCrop').value.trim(),q=parseInt(document.getElementById('bQty').value,10),dv=document.getElementById('bDate').value,tv=document.getElementById('bTime').value||'08:00';if(!c||!cr||isNaN(q)||q<1||!dv){showToast('⚠️ Complete all batch fields (Qty >= 1)','warn');return;}const u=Math.floor(new Date(`${dv}T${tv}:00+08:00`).getTime()/1000);if(isNaN(u)||u<1600000000){showToast('⚠️ Invalid Date/Time','err');return;}api('/api/addbatch?code='+encodeURIComponent(c)+'&crop='+encodeURIComponent(cr)+'&qty='+q+'&time='+u).then(r=>r.text()).then(res=>{if(res==='FULL'){showToast('⚠️ Max 10 batches reached! Delete old batch first.','warn');return;}if(res!=='OK'){showToast('⚠️ Could not log batch','err');return;}document.getElementById('bCode').value='';showToast('🌱 Batch Logged!');loadBatches();}).catch(()=>{});}
 function delBatch(id){if(!confirm('Remove this batch?'))return;api('/api/delbatch?id='+encodeURIComponent(id)).then(()=>{document.getElementById('batchInspector').style.display='none';showToast('🗑️ Batch removed');loadBatches();}).catch(()=>{});}
 
 function scheduleNextPoll(){
   if(pollTimer)clearTimeout(pollTimer);
-  const ms=(activeTab==='timers')?1200:2000;
+  const ms=(activeTab==='timers')?1200:(activeTab==='records'?2600:2000);
   pollTimer=setTimeout(()=>fetchStatus(false),ms);
 }
 
@@ -5083,6 +5717,9 @@ function fetchStatus(forceNow=false){
   const liveQ=(activeTab==='timers')?'&live=1':'';
   api('/api/status?ts='+Math.floor(Date.now()/1000)+liveQ).then(r=>r.json()).then(d=>{
     if(myReq!==statusReqId)return;
+    window.__SH_LAST_STATUS__=d;
+    if(window.__SH_LAST_DEV__&&d.deviceId&&window.__SH_LAST_DEV__!==d.deviceId&&typeof clearRecordsCache==='function')clearRecordsCache();
+    if(d.deviceId)window.__SH_LAST_DEV__=d.deviceId;
     const licOv=document.getElementById('licenseOverlay');
     if(licOv){
       if(d.licensed===false){
@@ -5215,7 +5852,7 @@ function fetchStatus(forceNow=false){
       const vEn=(d.enVoice!==undefined)?!!d.enVoice:true;setBtn('pVoiceMute',vEn,false);document.getElementById('txtVoice').innerText=vEn?'Voice Alerts':'Voice Muted';document.getElementById('subVoice').innerText=vEn?'Human Voice Active':'Speaker Silent';
       const simEl=document.getElementById('chkSimMode');if(simEl)simEl.checked=!!d.simMode;
       const flEl=document.getElementById('chkFloatSw');if(flEl)flEl.checked=!!d.enFloatSw;
-    const trb=document.getElementById('localTodayRecBox');if(trb){const lm=d.logMin!==undefined?d.logMin:15;trb.innerHTML='☁️ <b>Today Avg:</b> pH '+Number(d.tdPh||0).toFixed(2)+' • EC '+Number(d.tdEc||0).toFixed(2)+' • Tests: '+(d.tdTests||0)+' • Doses: '+((d.tdDEc||0)+(d.tdDPh||0))+(d.simMode?' <span style="color:#fbbf24;">(SIM paused)</span>':'')+'<br><span style="color:#7dd3fc;font-size:.67rem;">Log: '+(lm>0?(lm+'m'):'Tests Only')+' • Pending: '+(d.histPend||0)+' • Full history in Online App → Records</span>';}
+    const trb=document.getElementById('localTodayRecBox');if(trb){const lm=d.logMin!==undefined?d.logMin:15;const he=d.histErr?(' • <span style="color:#fca5a5;">Err: '+escHtml(d.histErr)+'</span>'):'';const srcTag=!d.fbCfg?'No Firebase':(!d.wifiOk?'Offline (Local NVS)':'Cloud Sync ON');trb.innerHTML='☁️ <b>Today Avg:</b> pH '+(d.tdN>0?Number(d.tdPh||0).toFixed(2):'--')+' • EC '+(d.tdN>0?Number(d.tdEc||0).toFixed(2):'--')+' • Tests: '+(d.tdTests||0)+' • Doses: '+((d.tdDEc||0)+(d.tdDPh||0))+(d.simMode?' <span style="color:#fbbf24;">(SIM paused)</span>':'')+'<br><span style="color:#7dd3fc;font-size:.67rem;">'+srcTag+' • Log: '+(lm>0?(lm+'m'):'Tests Only')+' • Pending: '+(d.histPend||0)+he+'</span>';}
     }
 
     const nPH=(ph/12)*100,nEC=Math.min(100,ec*45),nTp=Math.min(100,Math.max(0,temp*1.8)),nHm=Math.min(100,hum);
@@ -5273,7 +5910,7 @@ function togglePump(n){
 }
 
 function updateSubAuto(){api('/api/submode?ph='+(document.getElementById('chkAutoPH').checked?1:0)+'&ec='+(document.getElementById('chkAutoEC').checked?1:0)).then(()=>showToast('🤖 Auto AI Rules Updated')).catch(()=>{});}
-function toggleSimMode(){const simEl=document.getElementById('chkSimMode');if(!simEl)return;tapSeq++;const s=simEl.checked?1:0;api('/api/sim?en='+s).then(()=>{showToast(s?'🧪 Sim Mode Enabled':'🔬 Hardware Sensor Mode Enabled');fetchStatus(true);}).catch(()=>{fetchStatus(true);});}
+function toggleSimMode(){const simEl=document.getElementById('chkSimMode');if(!simEl)return;tapSeq++;const s=simEl.checked?1:0;api('/api/sim?en='+s).then(()=>{if(typeof clearRecordsCache==='function')clearRecordsCache();showToast(s?'🧪 Sim Mode Enabled':'🔬 Hardware Sensor Mode Enabled');fetchStatus(true);}).catch(()=>{fetchStatus(true);});}
 function toggleFloatSw(){const flEl=document.getElementById('chkFloatSw');if(!flEl)return;tapSeq++;const en=flEl.checked?1:0;api('/api/settings?enFloatSw='+en).then(()=>{showToast(en?'🛡️ Low-Water Float Switch Cutoff ENABLED (GPIO 4)':'🛡️ Low-Water Float Switch Cutoff DISABLED');fetchStatus(true);}).catch(()=>{fetchStatus(true);});}
 function saveManualCalibration(){
   if(firstLoad){showToast('⏳ Loading current settings...','warn');fetchStatus(true);return;}
@@ -5305,14 +5942,14 @@ function saveConfig(){
   const vmVal=document.getElementById('inValveMaxMin')?document.getElementById('inValveMaxMin').value:'10';
   const flVal=(document.getElementById('chkFloatSw')&&document.getElementById('chkFloatSw').checked)?'1':'0';
   const q='sensSec='+encodeURIComponent(document.getElementById('inSensSec').value)+'&dose='+encodeURIComponent(document.getElementById('inDose').value)+'&phUpDose='+encodeURIComponent(document.getElementById('inPhUpDose').value)+'&phDnDose='+encodeURIComponent(document.getElementById('inPhDnDose').value)+'&mix='+encodeURIComponent(document.getElementById('inMix').value)+'&wait='+encodeURIComponent(document.getElementById('inWait').value)+'&mistSec='+encodeURIComponent(document.getElementById('inMistSec').value)+'&mistCool='+encodeURIComponent(document.getElementById('inMistCool').value)+'&fanSec='+encodeURIComponent(document.getElementById('inFanSec').value)+'&tgIntMin='+encodeURIComponent(document.getElementById('inTgInt').value)+'&valveIntMin='+encodeURIComponent(document.getElementById('inValveInt').value)+'&valveDelSec='+encodeURIComponent(document.getElementById('inValveDel').value)+'&valveTstSec='+encodeURIComponent(document.getElementById('inValveTst').value)+'&maxCycles='+encodeURIComponent(document.getElementById('inMaxCycles').value)+'&valveMaxMin='+encodeURIComponent(vmVal)+'&logMin='+encodeURIComponent((document.getElementById('inLogMin')||{value:'15'}).value)+'&enFloatSw='+flVal+'&resOnMin='+encodeURIComponent(document.getElementById('inResOnMin').value)+'&resOffMin='+encodeURIComponent(document.getElementById('inResOffMin').value)+'&resStart='+encodeURIComponent(document.getElementById('inResStart').value)+'&resEnd='+encodeURIComponent(document.getElementById('inResEnd').value)+'&ecMin='+encodeURIComponent(document.getElementById('inEcMin').value)+'&ecMax='+encodeURIComponent(document.getElementById('inEcMax').value)+'&phMin='+encodeURIComponent(document.getElementById('inPhMin').value)+'&phMax='+encodeURIComponent(document.getElementById('inPhMax').value)+'&tFanOn='+tFanOn+'&tFanOff='+tFanOff+'&hMistOn='+hMistOn+'&hMistOff='+hMistOff+'&tgChat='+encodeURIComponent(document.getElementById('inTgChat').value)+'&tgToken='+encodeURIComponent(document.getElementById('inTgToken').value)+'&fbUrl='+encodeURIComponent(document.getElementById('inFbUrl').value)+'&fbApiKey='+encodeURIComponent(document.getElementById('inFbApiKey').value)+'&fbEmail='+encodeURIComponent(document.getElementById('inFbEmail').value)+'&fbPass='+encodeURIComponent(document.getElementById('inFbPass').value);
-  api('/api/settings?'+q).then(()=>{document.getElementById('inFbPass').value='';showToast('💾 Settings, Safety & Cloud Auth Saved!');firstLoad=true;fetchStatus(true);}).catch(()=>{});
+  api('/api/settings?'+q).then(()=>{document.getElementById('inFbPass').value='';if(typeof clearRecordsCache==='function')clearRecordsCache();showToast('💾 Settings, Safety & Cloud Auth Saved!');firstLoad=true;fetchStatus(true);}).catch(()=>{});
 }
 
 function saveAdminAp(){
   if(firstLoad){showToast('⏳ Loading current settings...','warn');fetchStatus(true);return;}
   const apP=document.getElementById('inApPass').value;
   if(apP.length>0&&apP.length<8){showToast('⚠️ AP Password must be at least 8 characters','warn');return;}
-  api('/api/saveadmin?devId='+encodeURIComponent(document.getElementById('inDevId').value.trim())+'&u='+encodeURIComponent(document.getElementById('inWebUser').value.trim())+'&p='+encodeURIComponent(document.getElementById('inWebPass').value)+'&as='+encodeURIComponent(document.getElementById('inApSsid').value.trim())+'&ap='+encodeURIComponent(apP)).then(r=>r.text()).then(m=>{showToast('🔐 '+m);document.getElementById('inWebPass').value='';document.getElementById('inApPass').value='';firstLoad=true;fetchStatus(true);}).catch(()=>{});
+  api('/api/saveadmin?devId='+encodeURIComponent(document.getElementById('inDevId').value.trim())+'&u='+encodeURIComponent(document.getElementById('inWebUser').value.trim())+'&p='+encodeURIComponent(document.getElementById('inWebPass').value)+'&as='+encodeURIComponent(document.getElementById('inApSsid').value.trim())+'&ap='+encodeURIComponent(apP)).then(r=>r.text()).then(m=>{if(typeof clearRecordsCache==='function')clearRecordsCache();showToast('🔐 '+m);document.getElementById('inWebPass').value='';document.getElementById('inApPass').value='';firstLoad=true;fetchStatus(true);}).catch(()=>{});
 }
 function syncClockFromPhone(){
   const ts=Math.floor(Date.now()/1000);
@@ -5453,6 +6090,678 @@ function activateLicense(){
       showToast('❌ Invalid License Key','err');
     }
   }).catch(()=>{shakeModal('licenseOverlay');showToast('⚠️ Activation error','err');});
+}
+
+
+/* ===================== CLOUD & LOCAL RECORDS + LETTUCE ANALYTICS (v11.3.1 — ASYNC ESP32 PROXY) ===================== */
+const REC_MONTH_NAMES=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+const REC_DAY_NAMES=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+let recState={
+  mode:'day',metric:'water',evtFilter:'ALL',
+  dateKey:'',monthKey:'',monthsList:[],
+  chartPoints:[],hoverIdx:-1,
+  lastExportRows:[],lastExportHeaders:[],lastExportName:'SmartHydro_Records.csv',
+  curEvents:[],curLogs:[],reqSeq:0,chartBound:false,
+  lastSource:'cloud',lastErr:'',tooLarge:false,monthsCapped:false
+};
+let recMonthCache=new Map(),recDayLogsCache=new Map(),recDayEvtsCache=new Map(),recMonthsLoaded=false;
+let espHistChain=Promise.resolve();
+
+function clearRecordsCache(){
+  recMonthCache.clear();recDayLogsCache.clear();recDayEvtsCache.clear();
+  recMonthsLoaded=false;recState.monthsList=[];
+}
+
+function getManilaDateParts(ms=Date.now()){
+  const ph=new Date(ms+28800000),y=ph.getUTCFullYear(),m=ph.getUTCMonth()+1,d=ph.getUTCDate();
+  return {y,m,d,dow:ph.getUTCDay(),dateKey:`${y}-${String(m).padStart(2,'0')}-${String(d).padStart(2,'0')}`,monthKey:`${y}-${String(m).padStart(2,'0')}`};
+}
+function parseDateKeyUTC(dk){const [y,m,d]=dk.split('-').map(Number);return Date.UTC(y,(m||1)-1,d||1);}
+function addDaysToKey(dk,delta){const dt=new Date(parseDateKeyUTC(dk)+delta*86400000);return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth()+1).padStart(2,'0')}-${String(dt.getUTCDate()).padStart(2,'0')}`;}
+function addMonthsToKey(mk,delta){const [y,m]=mk.split('-').map(Number);const dt=new Date(Date.UTC(y,(m||1)-1+delta,1));return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth()+1).padStart(2,'0')}`;}
+function getWeekRangeKeys(dk){
+  const dt=new Date(parseDateKeyUTC(dk)),dow=dt.getUTCDay(),diff=(dow===0)?-6:(1-dow),mon=addDaysToKey(dk,diff),keys=[];
+  for(let i=0;i<7;i++)keys.push(addDaysToKey(mon,i));
+  return keys;
+}
+function fmtMonthLabel(mk){const [y,m]=mk.split('-').map(Number);return `${REC_MONTH_NAMES[(m||1)-1]} ${y}`;}
+function fmtShortDateLabel(dk){const dt=new Date(parseDateKeyUTC(dk));return `${REC_MONTH_NAMES[dt.getUTCMonth()]} ${String(dt.getUTCDate()).padStart(2,'0')}`;}
+function fmtManilaTimeShort(u){
+  const n=Number(u)||0;if(n<1600000000)return '--:--';
+  const ph=new Date(n*1000+28800000);let h=ph.getUTCHours();
+  const min=String(ph.getUTCMinutes()).padStart(2,'0'),ap=h>=12?'PM':'AM';
+  h=h%12;if(h===0)h=12;return `${h}:${min} ${ap}`;
+}
+function ensureRecDefaults(){const p=getManilaDateParts();if(!recState.dateKey)recState.dateKey=p.dateKey;if(!recState.monthKey)recState.monthKey=p.monthKey;}
+
+function recSleep(ms){return new Promise(r=>setTimeout(r,ms));}
+
+// Serialized 1-at-a-time caller for ESP32 non-blocking GET /api/history (polls HTTP 202 without clobbering proxy slot)
+function fetchEspHistory(type,key,force,mySeq){
+  const run=async()=>{
+    if(mySeq!==undefined&&mySeq!==recState.reqSeq)return {aborted:true};
+    const base='/api/history?type='+encodeURIComponent(type)+(key?'&key='+encodeURIComponent(key):'');
+    for(let attempt=0;attempt<24;attempt++){
+      if(mySeq!==undefined&&mySeq!==recState.reqSeq)return {aborted:true};
+      const url=base+(force&&attempt===0?'&force=1':'');
+      let res;
+      try{
+        res=await api(url,6000);
+      }catch(e){
+        const em=String((e&&e.message)||'NET_ERR');
+        if(em==='401'||em==='403')return {ok:false,err:'HTTP '+em,auth:true};
+        return {ok:false,offline:true,err:em};
+      }
+      if(res.status===202){await recSleep(320);continue;}
+      let js=null;
+      try{js=await res.json();}catch(_){return {ok:false,err:'BAD_JSON'};}
+      if(js&&js.pending){await recSleep(320);continue;}
+      return js||{ok:false,err:'EMPTY'};
+    }
+    return {ok:false,err:'TIMEOUT'};
+  };
+  const next=espHistChain.then(run,run);
+  espHistChain=next.catch(()=>{});
+  return next;
+}
+
+function recordProxyOutcome(resp){
+  if(!resp||resp.aborted)return;
+  if(resp.ok)return;
+  if(resp.noFb){recState.lastSource='nofb';recState.lastErr='';return;}
+  if(resp.offline){recState.lastSource='offline';recState.lastErr='';return;}
+  if(resp.err==='TOO_LARGE'){recState.tooLarge=true;return;}
+  recState.lastSource='err';recState.lastErr=resp.err||'ERROR';
+}
+
+async function fetchRecMonths(force,mySeq){
+  const nowP=getManilaDateParts();
+  if(recMonthsLoaded&&!force&&recState.monthsList.length)return recState.monthsList;
+  const set=new Set([nowP.monthKey]);
+  const r=await fetchEspHistory('months','',force,mySeq);
+  if(r&&r.aborted)return [];
+  recordProxyOutcome(r);
+  if(r&&r.ok&&r.data&&typeof r.data==='object'){
+    Object.keys(r.data).forEach(k=>{if(/^\d{4}-\d{2}$/.test(k)&&r.data[k])set.add(k);});
+    recMonthsLoaded=true;
+  }
+  recState.monthsList=Array.from(set).sort().reverse();
+  return recState.monthsList;
+}
+
+async function fetchRecMonthDaily(mk,force,mySeq){
+  if(!force&&recMonthCache.has(mk))return recMonthCache.get(mk);
+  const r=await fetchEspHistory('daily',mk,force,mySeq);
+  if(r&&r.aborted)return {};
+  recordProxyOutcome(r);
+  if(r&&r.ok){
+    const out=(r.data&&typeof r.data==='object')?r.data:{};
+    recMonthCache.set(mk,out);
+    return out;
+  }
+  return {};
+}
+
+async function fetchRecDayLogs(dk,force,mySeq){
+  if(!force&&recDayLogsCache.has(dk))return recDayLogsCache.get(dk);
+  const r=await fetchEspHistory('logs',dk,force,mySeq);
+  if(r&&r.aborted)return [];
+  recordProxyOutcome(r);
+  if(r&&r.ok){
+    const arr=(r.data&&typeof r.data==='object')
+      ?Object.entries(r.data).map(([k,v])=>({ts:Number((v&&v.ts)||k),...v})).filter(x=>x.ts>1700000000).sort((a,b)=>a.ts-b.ts)
+      :[];
+    recDayLogsCache.set(dk,arr);
+    return arr;
+  }
+  return [];
+}
+
+async function fetchRecDayEvents(dk,force,mySeq){
+  if(!force&&recDayEvtsCache.has(dk))return recDayEvtsCache.get(dk);
+  const r=await fetchEspHistory('events',dk,force,mySeq);
+  if(r&&r.aborted)return [];
+  recordProxyOutcome(r);
+  if(r&&r.ok){
+    const arr=(r.data&&typeof r.data==='object')
+      ?Object.values(r.data).filter(x=>x&&x.ts>1700000000).sort((a,b)=>b.ts-a.ts)
+      :[];
+    recDayEvtsCache.set(dk,arr);
+    return arr;
+  }
+  return [];
+}
+
+async function fetchLocalTodayFallback(){
+  try{
+    const r=await api('/api/today',4500);
+    return await r.json();
+  }catch(_){return null;}
+}
+
+function aggregateDailyList(rows){
+  const a={days:0,n:0,phN:0,ecN:0,cN:0,okN:0,phSum:0,phMin:Infinity,phMax:-Infinity,ecSum:0,ecMin:Infinity,ecMax:-Infinity,tSum:0,tMin:Infinity,tMax:-Infinity,hSum:0,hMin:Infinity,hMax:-Infinity,aqiSum:0,dEc:0,dPhU:0,dPhD:0,tests:0,lowW:0};
+  rows.forEach(r=>{
+    if(!r||typeof r!=='object')return;
+    const rn=Number(r.n||0),rPhN=Number(r.phN!==undefined?r.phN:rn),rEcN=Number(r.ecN!==undefined?r.ecN:rn),rCN=Number(r.cN!==undefined?r.cN:rn);
+    if(rn>0||Number(r.tests||0)>0||Number(r.dEc||0)>0||Number(r.dPhU||0)>0||Number(r.dPhD||0)>0||Number(r.lowW||0)>0)a.days++;
+    a.n+=rn;a.okN+=Number(r.okN||0);
+    if(rPhN>0){
+      a.phN+=rPhN;a.phSum+=(r.phSum!==undefined)?Number(r.phSum):(Number(r.phAvg||0)*rPhN);
+      if(Number(r.phMin)>0.1)a.phMin=Math.min(a.phMin,Number(r.phMin));
+      if(Number(r.phMax)>0.1)a.phMax=Math.max(a.phMax,Number(r.phMax));
+    }
+    if(rEcN>0){
+      a.ecN+=rEcN;a.ecSum+=(r.ecSum!==undefined)?Number(r.ecSum):(Number(r.ecAvg||0)*rEcN);
+      if(Number(r.ecMin)>0.01)a.ecMin=Math.min(a.ecMin,Number(r.ecMin));
+      if(Number(r.ecMax)>0.01)a.ecMax=Math.max(a.ecMax,Number(r.ecMax));
+    }
+    if(rCN>0){
+      a.cN+=rCN;
+      a.tSum+=(r.tSum!==undefined)?Number(r.tSum):(Number(r.tAvg||0)*rCN);
+      a.hSum+=(r.hSum!==undefined)?Number(r.hSum):(Number(r.hAvg||0)*rCN);
+      if(r.tMin!==undefined&&Number(r.tMin)>-80&&Number(r.tMin)<85)a.tMin=Math.min(a.tMin,Number(r.tMin));
+      if(r.tMax!==undefined&&Number(r.tMax)>-80&&Number(r.tMax)<85)a.tMax=Math.max(a.tMax,Number(r.tMax));
+      if(r.hMin!==undefined&&Number(r.hMin)>=0&&Number(r.hMin)<=100)a.hMin=Math.min(a.hMin,Number(r.hMin));
+      if(r.hMax!==undefined&&Number(r.hMax)>=0&&Number(r.hMax)<=100)a.hMax=Math.max(a.hMax,Number(r.hMax));
+      a.aqiSum+=Number(r.aqiSum||0);
+    }
+    a.dEc+=Number(r.dEc||0);a.dPhU+=Number(r.dPhU||0);a.dPhD+=Number(r.dPhD||0);a.tests+=Number(r.tests||0);a.lowW+=Number(r.lowW||0);
+  });
+  a.phAvg=a.phN>0?a.phSum/a.phN:null;
+  a.ecAvg=a.ecN>0?a.ecSum/a.ecN:null;
+  a.tAvg=a.cN>0?a.tSum/a.cN:null;
+  a.hAvg=a.cN>0?a.hSum/a.cN:null;
+  a.aqiAvg=a.cN>0?Math.round(a.aqiSum/a.cN):null;
+  const okDen=Math.min(a.phN,a.ecN);
+  a.okPct=okDen>0?Math.min(100,Math.round((a.okN/okDen)*100)):null;
+  ['phMin','phMax','ecMin','ecMax','tMin','tMax','hMin','hMax'].forEach(k=>{if(!isFinite(a[k]))a[k]=null;});
+  return a;
+}
+
+function getRecTargets(){
+  const st=window.__SH_LAST_STATUS__||{};
+  return {phMin:Number(st.phMin??5.5),phMax:Number(st.phMax??6.5),ecMin:Number(st.ecMin??1.2),ecMax:Number(st.ecMax??1.5),tFanOn:Number(st.tFanOn??29.0),hMistOn:Number(st.hMistOn??35),simMode:!!st.simMode,wifiOk:st.wifiOk!==false,fbCfg:st.fbCfg!==false,staIP:st.staIP||'',devId:st.deviceId||'UNIT'};
+}
+function setRecBadge(id,text,isWarn){const el=document.getElementById(id);if(!el)return;el.innerText=text;el.className='t-badge'+(isWarn?' warn':'');}
+function setRecMode(mode){
+  ensureRecDefaults();recState.mode=mode;recState.hoverIdx=-1;
+  ['day','week','month','all'].forEach(m=>{const b=document.getElementById('recMode-'+m);if(b)b.classList.toggle('active',m===mode);});
+  syncRecPickers();loadRecordsView(false);
+}
+function syncRecPickers(){
+  ['day','week','month','all'].forEach(m=>{const b=document.getElementById('recMode-'+m);if(b)b.classList.toggle('active',m===recState.mode);});
+  const di=document.getElementById('recDateInput'),ms=document.getElementById('recMonthSelect'),al=document.getElementById('recAllLabel'),pb=document.getElementById('recPrevBtn'),nb=document.getElementById('recNextBtn');
+  if(di){di.style.display=(recState.mode==='day'||recState.mode==='week')?'block':'none';di.value=recState.dateKey;}
+  if(ms){
+    ms.style.display=(recState.mode==='month')?'block':'none';
+    const opts=new Set(recState.monthsList);opts.add(recState.monthKey);
+    ms.innerHTML=Array.from(opts).sort().reverse().map(mk=>`<option value="${mk}"${mk===recState.monthKey?' selected':''}>${fmtMonthLabel(mk)}</option>`).join('');
+  }
+  if(al)al.style.display=(recState.mode==='all')?'block':'none';
+  if(pb)pb.style.display=(recState.mode==='all')?'none':'inline-block';
+  if(nb)nb.style.display=(recState.mode==='all')?'none':'inline-block';
+}
+function stepRecPeriod(delta){
+  ensureRecDefaults();
+  if(recState.mode==='day')recState.dateKey=addDaysToKey(recState.dateKey,delta);
+  else if(recState.mode==='week')recState.dateKey=addDaysToKey(recState.dateKey,delta*7);
+  else if(recState.mode==='month')recState.monthKey=addMonthsToKey(recState.monthKey,delta);
+  if(recState.mode!=='month')recState.monthKey=recState.dateKey.slice(0,7);
+  recState.hoverIdx=-1;syncRecPickers();loadRecordsView(false);
+}
+function onRecDatePick(){const v=(document.getElementById('recDateInput')||{}).value;if(/^\d{4}-\d{2}-\d{2}$/.test(v)){recState.dateKey=v;recState.monthKey=v.slice(0,7);recState.hoverIdx=-1;loadRecordsView(false);}}
+function onRecMonthPick(){const v=(document.getElementById('recMonthSelect')||{}).value;if(/^\d{4}-\d{2}$/.test(v)){recState.monthKey=v;recState.hoverIdx=-1;loadRecordsView(false);}}
+function setRecMetric(metric){
+  recState.metric=metric;recState.hoverIdx=-1;
+  const bw=document.getElementById('recMet-water'),bc=document.getElementById('recMet-climate');
+  if(bw)bw.classList.toggle('active',metric==='water');if(bc)bc.classList.toggle('active',metric==='climate');
+  const leg=document.getElementById('recLegendRow');
+  if(leg)leg.innerHTML=metric==='water'
+    ?'<div class="leg-item"><span class="leg-dot" style="background:#38bdf8;"></span>pH (Left)</div><div class="leg-item"><span class="leg-dot" style="background:#4ade80;"></span>EC mS/cm (Right)</div><div class="leg-item"><span class="leg-dot" style="background:rgba(56,189,248,.32);border:1px dashed #38bdf8;"></span>pH Target Band</div>'
+    :'<div class="leg-item"><span class="leg-dot" style="background:#f59e0b;"></span>Temp °C (Left)</div><div class="leg-item"><span class="leg-dot" style="background:#a855f7;"></span>RH % (Right)</div><div class="leg-item"><span class="leg-dot" style="background:rgba(74,222,128,.22);border:1px dashed #4ade80;"></span>Lettuce Ideal 18–26°C</div>';
+  drawRecChart();
+}
+function setRecEvtFilter(flt,btn){recState.evtFilter=flt;document.querySelectorAll('.rec-flt').forEach(b=>b.classList.remove('active'));if(btn)btn.classList.add('active');renderRecEventsList();}
+function drillToDay(dk){recState.dateKey=dk;recState.monthKey=dk.slice(0,7);setRecMode('day');}
+function drillToMonth(mk){recState.monthKey=mk;setRecMode('month');}
+function openInspectedBatchHistory(){
+  const b=window.__SH_INSPECTED_BATCH__;if(!b||!b.sown)return;
+  const p=getManilaDateParts(Number(b.sown)*1000);
+  recState.monthKey=p.monthKey;recState.dateKey=p.dateKey;
+  switchTab('records');setRecMode('month');
+}
+
+async function loadRecordsView(force=false){
+  clearTimeout(window.__SH_REC_TIMER__);
+  ensureRecDefaults();bindRecChartPointer();
+  const mySeq=++recState.reqSeq;
+  if(force){clearRecordsCache();}
+  recState.lastSource='cloud';recState.lastErr='';recState.tooLarge=false;recState.monthsCapped=false;
+  const csvBox=document.getElementById('recCsvBox');if(csvBox)csvBox.style.display='none';
+
+  const badge=document.getElementById('recSyncBadge');
+  if(badge){badge.innerText='LOADING...';badge.className='t-badge tnum';}
+
+  const tgt=getRecTargets(),nowP=getManilaDateParts(),devLabel=tgt.devId||'UNIT';
+  const notice=document.getElementById('recNoticeBox'),breakPanel=document.getElementById('recBreakdownPanel'),evtsPanel=document.getElementById('recEventsPanel');
+
+  if(!tgt.fbCfg){
+    recState.lastSource='nofb';
+    recState.monthsList=[nowP.monthKey];
+  }else if(!tgt.wifiOk){
+    recState.lastSource='offline';
+    recState.monthsList=[nowP.monthKey];
+  }else{
+    await fetchRecMonths(force,mySeq);
+    if(mySeq!==recState.reqSeq)return;
+  }
+  syncRecPickers();
+
+  let agg=aggregateDailyList([]),titleStr='',metaStr='',hasData=false,usedLocalFallback=false;
+  const canQueryCloud=(recState.lastSource==='cloud');
+
+  if(recState.mode==='day'){
+    const dk=recState.dateKey,mk=dk.slice(0,7);
+    let mMap={},logs=[],evts=[];
+    if(canQueryCloud){
+      mMap=await fetchRecMonthDaily(mk,force,mySeq);
+      if(mySeq!==recState.reqSeq)return;
+      if(recState.lastSource==='cloud'){
+        logs=await fetchRecDayLogs(dk,force,mySeq);
+        if(mySeq!==recState.reqSeq)return;
+      }
+      if(recState.lastSource==='cloud'){
+        evts=await fetchRecDayEvents(dk,force,mySeq);
+        if(mySeq!==recState.reqSeq)return;
+      }
+    }
+    let dayRow=(mMap&&mMap[dk])?mMap[dk]:null;
+    // Offline / unsynced fallback: pull today's NVS DailyRollup + last 12 RAM events directly from ESP32
+    if(dk===nowP.dateKey&&(!dayRow||(recState.lastSource!=='cloud'))){
+      const loc=await fetchLocalTodayFallback();
+      if(mySeq!==recState.reqSeq)return;
+      if(loc&&loc.daily&&(!loc.daily.d||loc.daily.d===dk)){
+        const ld=loc.daily;
+        if(!dayRow&&(Number(ld.n||0)>0||Number(ld.tests||0)>0||Number(ld.dEc||0)>0||Number(ld.dPhU||0)>0||Number(ld.dPhD||0)>0||Number(ld.lowW||0)>0)){
+          dayRow=ld;usedLocalFallback=true;
+        }
+        if(!evts.length&&Array.isArray(loc.events)&&loc.events.length){
+          evts=[...loc.events].reverse();usedLocalFallback=true;
+        }
+      }
+    }
+    recState.curLogs=logs;recState.curEvents=evts;
+
+    if(dayRow){
+      agg=aggregateDailyList([dayRow]);
+    }else if(logs.length){
+      const synth={d:dk,n:0,phN:0,ecN:0,cN:0,okN:0,phSum:0,phMin:99,phMax:0,ecSum:0,ecMin:99,ecMax:0,tSum:0,tMin:99,tMax:-99,hSum:0,hMin:99,hMax:0,aqiSum:0,dEc:0,dPhU:0,dPhD:0,tests:0,lowW:0};
+      logs.forEach(p=>{
+        synth.n++;
+        const vp=p.ph!==null&&p.ph!==undefined&&Number(p.ph)>0.5,ve=p.ec!==null&&p.ec!==undefined&&Number(p.ec)>0.02;
+        if(vp){const v=Number(p.ph);synth.phN++;synth.phSum+=v;synth.phMin=Math.min(synth.phMin,v);synth.phMax=Math.max(synth.phMax,v);}
+        if(ve){const v=Number(p.ec);synth.ecN++;synth.ecSum+=v;synth.ecMin=Math.min(synth.ecMin,v);synth.ecMax=Math.max(synth.ecMax,v);}
+        if(vp&&ve&&p.ph>=tgt.phMin&&p.ph<=tgt.phMax&&p.ec>=tgt.ecMin&&p.ec<=tgt.ecMax)synth.okN++;
+        if(p.t!==null&&p.t!==undefined){const t=Number(p.t),h=Number(p.h??0);synth.cN++;synth.tSum+=t;synth.tMin=Math.min(synth.tMin,t);synth.tMax=Math.max(synth.tMax,t);synth.hSum+=h;synth.hMin=Math.min(synth.hMin,h);synth.hMax=Math.max(synth.hMax,h);synth.aqiSum+=Number(p.aqi||0);}
+        if(p.src==='T')synth.tests++;
+      });
+      agg=aggregateDailyList([synth]);
+    }
+    hasData=agg.n>0||agg.tests>0||agg.dEc>0||agg.dPhU>0||agg.dPhD>0||agg.lowW>0||logs.length>0||evts.length>0;
+    const dt=new Date(parseDateKeyUTC(dk));
+    titleStr=`📅 ${REC_DAY_NAMES[dt.getUTCDay()]}, ${fmtShortDateLabel(dk)}, ${dt.getUTCFullYear()}`;
+    metaStr=usedLocalFallback&&!logs.length?`${agg.n} local samples • ${evts.length} recent events`:`${logs.length||agg.n} readings • ${evts.length} events`;
+
+    recState.chartPoints=logs.map(p=>({
+      xLbl:fmtManilaTimeShort(p.ts),tipTitle:`${fmtManilaTimeShort(p.ts)} (${p.src==='T'?'Auto Test':'Log'})`,
+      ph:(p.ph!==null&&p.ph!==undefined&&Number(p.ph)>0.5)?Number(p.ph):null,
+      ec:(p.ec!==null&&p.ec!==undefined&&Number(p.ec)>0.02)?Number(p.ec):null,
+      t:(p.t!==null&&p.t!==undefined)?Number(p.t):null,
+      h:(p.h!==null&&p.h!==undefined)?Number(p.h):null,
+      extra:`AQI ${p.aqi??'--'}`
+    }));
+
+    if(breakPanel)breakPanel.style.display='none';
+    if(evtsPanel)evtsPanel.style.display='block';
+    renderRecEventsList();renderRecRawTable();
+
+    recState.lastExportName=`SmartHydro_${devLabel}_Day_${dk}.csv`;
+    if(logs.length){
+      recState.lastExportHeaders=['Date','Time (Manila)','Type','pH','EC (mS/cm)','PPM (x700)','Temp (C)','Humidity (%RH)','AQI'];
+      recState.lastExportRows=logs.map(p=>[dk,fmtManilaTimeShort(p.ts),p.src==='T'?'Auto Test':'Periodic',p.ph??'',p.ec??'',p.ec?Math.round(p.ec*PPM_MULT):'',p.t??'',p.h??'',p.aqi??'']);
+    }else if(hasData){
+      recState.lastExportHeaders=['Date','Samples','Avg pH','Min pH','Max pH','Avg EC','Min EC','Max EC','Avg Temp (C)','Avg RH (%)','In-Target %','Tests','Nut A/B','pH UP','pH DOWN','Low Water'];
+      recState.lastExportRows=[[dk,agg.n,agg.phAvg!==null?agg.phAvg.toFixed(2):'',agg.phMin!==null?agg.phMin.toFixed(2):'',agg.phMax!==null?agg.phMax.toFixed(2):'',agg.ecAvg!==null?agg.ecAvg.toFixed(2):'',agg.ecMin!==null?agg.ecMin.toFixed(2):'',agg.ecMax!==null?agg.ecMax.toFixed(2):'',agg.tAvg!==null?agg.tAvg.toFixed(1):'',agg.hAvg!==null?agg.hAvg.toFixed(1):'',agg.okPct??'',agg.tests,agg.dEc,agg.dPhU,agg.dPhD,agg.lowW]];
+    }else{recState.lastExportRows=[];}
+  }else if(recState.mode==='week'){
+    const keys=getWeekRangeKeys(recState.dateKey);
+    const needed=Array.from(new Set(keys.map(k=>k.slice(0,7))));
+    const merged={};
+    if(canQueryCloud){
+      for(const mk of needed){
+        const mm=await fetchRecMonthDaily(mk,force,mySeq);
+        if(mySeq!==recState.reqSeq)return;
+        Object.assign(merged,mm);
+        if(recState.lastSource!=='cloud')break;
+      }
+    }
+    const rows=keys.map(k=>merged[k]).filter(Boolean);
+    agg=aggregateDailyList(rows);hasData=rows.length>0;
+    titleStr=`📆 Week: ${fmtShortDateLabel(keys[0])} – ${fmtShortDateLabel(keys[6])}, ${keys[6].slice(0,4)}`;
+    metaStr=`${rows.length}/7 days recorded • ${agg.n} samples`;
+    recState.chartPoints=keys.map(k=>{
+      const r=merged[k],dt=new Date(parseDateKeyUTC(k)),ra=r?aggregateDailyList([r]):null;
+      return {xLbl:`${REC_DAY_NAMES[dt.getUTCDay()]} ${k.slice(8)}`,tipTitle:`${REC_DAY_NAMES[dt.getUTCDay()]} ${fmtShortDateLabel(k)}`,ph:ra?ra.phAvg:null,ec:ra?ra.ecAvg:null,t:ra?ra.tAvg:null,h:ra?ra.hAvg:null,extra:ra?`Doses ${ra.dEc+ra.dPhU+ra.dPhD} • OK ${ra.okPct??'--'}%`:'No data'};
+    });
+    if(breakPanel)breakPanel.style.display='block';
+    if(evtsPanel)evtsPanel.style.display='none';
+    document.getElementById('recBreakTitle').innerText='📅 Weekly Daily Averages (Tap day)';
+    renderRecBreakdownDays(keys,merged);
+    recState.lastExportName=`SmartHydro_${devLabel}_Week_${keys[0]}_to_${keys[6]}.csv`;
+    recState.lastExportHeaders=['Date','Samples','Avg pH','Min pH','Max pH','Avg EC','Min EC','Max EC','Avg Temp (C)','Avg RH (%)','In-Target %','Tests','Nut A/B','pH UP','pH DOWN','Low Water'];
+    recState.lastExportRows=keys.map(k=>{const r=merged[k];if(!r)return [k,0,'','','','','','','','','',0,0,0,0,0];const ra=aggregateDailyList([r]);return [k,ra.n,ra.phAvg!==null?ra.phAvg.toFixed(2):'',ra.phMin!==null?ra.phMin.toFixed(2):'',ra.phMax!==null?ra.phMax.toFixed(2):'',ra.ecAvg!==null?ra.ecAvg.toFixed(2):'',ra.ecMin!==null?ra.ecMin.toFixed(2):'',ra.ecMax!==null?ra.ecMax.toFixed(2):'',ra.tAvg!==null?ra.tAvg.toFixed(1):'',ra.hAvg!==null?ra.hAvg.toFixed(1):'',ra.okPct??'',ra.tests,ra.dEc,ra.dPhU,ra.dPhD,ra.lowW];});
+  }else if(recState.mode==='month'){
+    const mk=recState.monthKey;
+    const mMap=canQueryCloud?(await fetchRecMonthDaily(mk,force,mySeq)):{};
+    if(mySeq!==recState.reqSeq)return;
+    const [yr,mo]=mk.split('-').map(Number),daysInMo=new Date(Date.UTC(yr,mo,0)).getUTCDate(),keys=[];
+    for(let dy=1;dy<=daysInMo;dy++)keys.push(`${yr}-${String(mo).padStart(2,'0')}-${String(dy).padStart(2,'0')}`);
+    const rows=keys.map(k=>mMap[k]).filter(Boolean);
+    agg=aggregateDailyList(rows);hasData=rows.length>0;
+    titleStr=`🗓️ Month: ${fmtMonthLabel(mk)}`;metaStr=`${rows.length}/${daysInMo} days recorded • ${agg.n} samples`;
+    recState.chartPoints=keys.map(k=>{
+      const r=mMap[k],ra=r?aggregateDailyList([r]):null;
+      return {xLbl:String(Number(k.slice(8))),tipTitle:`${fmtShortDateLabel(k)}, ${yr}`,ph:ra?ra.phAvg:null,ec:ra?ra.ecAvg:null,t:ra?ra.tAvg:null,h:ra?ra.hAvg:null,extra:ra?`Doses ${ra.dEc+ra.dPhU+ra.dPhD} • OK ${ra.okPct??'--'}%`:'No data'};
+    });
+    if(breakPanel)breakPanel.style.display='block';
+    if(evtsPanel)evtsPanel.style.display='none';
+    document.getElementById('recBreakTitle').innerText=`📅 ${fmtMonthLabel(mk)} — Daily Averages`;
+    renderRecBreakdownDays([...keys].reverse(),mMap);
+    recState.lastExportName=`SmartHydro_${devLabel}_Month_${mk}.csv`;
+    recState.lastExportHeaders=['Date','Samples','Avg pH','Min pH','Max pH','Avg EC','Min EC','Max EC','Avg Temp (C)','Avg RH (%)','In-Target %','Tests','Nut A/B','pH UP','pH DOWN','Low Water'];
+    recState.lastExportRows=keys.filter(k=>mMap[k]).map(k=>{const ra=aggregateDailyList([mMap[k]]);return [k,ra.n,ra.phAvg!==null?ra.phAvg.toFixed(2):'',ra.phMin!==null?ra.phMin.toFixed(2):'',ra.phMax!==null?ra.phMax.toFixed(2):'',ra.ecAvg!==null?ra.ecAvg.toFixed(2):'',ra.ecMin!==null?ra.ecMin.toFixed(2):'',ra.ecMax!==null?ra.ecMax.toFixed(2):'',ra.tAvg!==null?ra.tAvg.toFixed(1):'',ra.hAvg!==null?ra.hAvg.toFixed(1):'',ra.okPct??'',ra.tests,ra.dEc,ra.dPhU,ra.dPhD,ra.lowW];});
+  }else{
+    let months=[...recState.monthsList].sort();
+    if(months.length>12){months=months.slice(-12);recState.monthsCapped=true;}
+    const allRows=[],monthSummaries=[];
+    for(const mk of months){
+      const mm=canQueryCloud&&recState.lastSource==='cloud'?(await fetchRecMonthDaily(mk,force,mySeq)):{};
+      if(mySeq!==recState.reqSeq)return;
+      const rows=Object.values(mm||{});rows.forEach(r=>allRows.push(r));
+      monthSummaries.push({mk,agg:aggregateDailyList(rows)});
+    }
+    agg=aggregateDailyList(allRows);hasData=allRows.length>0;
+    titleStr=`📚 Previous Months (${months.length}${recState.monthsCapped?' latest':''})`;
+    metaStr=`${agg.days} total days • ${agg.n} samples`;
+    recState.chartPoints=monthSummaries.map(({mk,agg:ma})=>({xLbl:fmtMonthLabel(mk).replace(' 20'," '"),tipTitle:fmtMonthLabel(mk),ph:ma.phAvg,ec:ma.ecAvg,t:ma.tAvg,h:ma.hAvg,extra:`${ma.days}d • Doses ${ma.dEc+ma.dPhU+ma.dPhD} • OK ${ma.okPct??'--'}%`}));
+    if(breakPanel)breakPanel.style.display='block';
+    if(evtsPanel)evtsPanel.style.display='none';
+    document.getElementById('recBreakTitle').innerText='📚 Monthly Comparison (Tap month)';
+    const tb=document.getElementById('recBreakTbody');
+    if(tb){
+      tb.innerHTML=[...monthSummaries].reverse().map(({mk,agg:ma})=>{
+        const doses=ma.dEc+ma.dPhU+ma.dPhD;
+        return `<tr class="rec-tbl-row" onclick="drillToMonth('${mk}')"><td><b>${fmtMonthLabel(mk)}</b><div style="font-size:.6rem;color:#94a3b8;">${ma.days}d</div></td><td class="tnum" style="color:#38bdf8;font-weight:800;">${ma.phAvg!==null?ma.phAvg.toFixed(2):'--'}</td><td class="tnum" style="color:#4ade80;font-weight:800;">${ma.ecAvg!==null?ma.ecAvg.toFixed(2):'--'}</td><td class="tnum" style="color:#fbbf24;">${ma.tAvg!==null?ma.tAvg.toFixed(1)+'°':'--'}</td><td class="tnum">${doses}</td><td class="tnum" style="font-weight:800;color:${(ma.okPct??0)>=80?'#4ade80':'#fde68a'};">${ma.okPct!==null?ma.okPct+'%':'--'}</td></tr>`;
+      }).join('')||'<tr><td colspan="6" style="text-align:center;padding:16px;color:#94a3b8;">No monthly records yet.</td></tr>';
+    }
+    recState.lastExportName=`SmartHydro_${devLabel}_AllMonths.csv`;
+    recState.lastExportHeaders=['Month','Days','Samples','Avg pH','Min pH','Max pH','Avg EC','Min EC','Max EC','Avg Temp (C)','Avg RH (%)','In-Target %','Tests','Nut A/B','pH UP','pH DOWN','Low Water'];
+    recState.lastExportRows=[...monthSummaries].reverse().map(({mk,agg:ma})=>[mk,ma.days,ma.n,ma.phAvg!==null?ma.phAvg.toFixed(2):'',ma.phMin!==null?ma.phMin.toFixed(2):'',ma.phMax!==null?ma.phMax.toFixed(2):'',ma.ecAvg!==null?ma.ecAvg.toFixed(2):'',ma.ecMin!==null?ma.ecMin.toFixed(2):'',ma.ecMax!==null?ma.ecMax.toFixed(2):'',ma.tAvg!==null?ma.tAvg.toFixed(1):'',ma.hAvg!==null?ma.hAvg.toFixed(1):'',ma.okPct??'',ma.tests,ma.dEc,ma.dPhU,ma.dPhD,ma.lowW]);
+  }
+
+  document.getElementById('recPeriodTitle').innerText=titleStr;
+  document.getElementById('recSampleMeta').innerText=metaStr;
+  if(badge){
+    if(recState.lastSource==='nofb')setRecBadge('recSyncBadge','LOCAL ONLY',true);
+    else if(recState.lastSource==='offline')setRecBadge('recSyncBadge','OFFLINE • TODAY',true);
+    else if(recState.lastSource==='err')setRecBadge('recSyncBadge',recState.lastErr||'SYNC ERR',true);
+    else if(usedLocalFallback)setRecBadge('recSyncBadge','LOCAL TODAY',false);
+    else setRecBadge('recSyncBadge',hasData?'CLOUD SYNCED':'NO DATA',!hasData);
+  }
+
+  if(notice){
+    notice.className='rec-notice';
+    if(recState.lastSource==='nofb'){
+      notice.className='rec-notice info';notice.style.display='block';
+      notice.innerHTML='ℹ️ <b>Wala pang naka-save na Firebase URL sa Settings.</b> Ipinapakita muna ang <b>local Today rollup</b> ng ESP32. Ilagay ang Firebase URL + Auth sa <b>AI &amp; Cal → Settings</b> para ma-save ang full Week/Month history.';
+    }else if(recState.lastSource==='offline'){
+      notice.style.display='block';
+      notice.innerHTML='📡 <b>OFFLINE MODE (Walang Router WiFi ang ESP32):</b> Ipinapakita ang <b>Today local average at huling 12 events</b> mula sa ESP32 memory. Awtomatikong ia-upload ito sa Firebase at lalabas ang Week/Month/Previous Months kapag nakakonekta ulit ang ESP32 sa WiFi router.';
+    }else if(recState.lastSource==='err'){
+      notice.className='rec-notice err';notice.style.display='block';
+      const tip=(recState.lastErr==='HTTP 403')?'I-check ang <b>Firebase Realtime Database Rules</b> para may read/write permission ang unit account.':((recState.lastErr==='HTTP 401'||recState.lastErr==='AUTH_FAILED')?'I-check ang <b>Firebase API Key, Email, at Password</b> sa Settings.':'I-check ang internet connection ng router at i-tap ang <b>🔄 Sync from Cloud</b>.');
+      notice.innerHTML=`⚠️ <b>Hindi makuha ang cloud history (${escHtml(recState.lastErr)}):</b> ${tip}`;
+    }else if(recState.tooLarge){
+      notice.style.display='block';
+      notice.innerHTML='📦 <b>Sobrang dami ng raw logs ngayong araw (&gt;48 KB):</b> Pinrotektahan ng ESP32 ang memory nito kaya naka-display pa rin ang <b>Daily Average</b>. Buksan ang Online Android App para sa kumpletong raw list.';
+    }else if(tgt.simMode){
+      notice.style.display='block';
+      notice.innerHTML='🧪 <b>Simulation Mode is ON:</b> Pansamantalang naka-pause ang pag-save ng bagong readings para hindi mahaluan ng fake values ang totoong harvest record ng lettuce mo. I-off ang Sim Mode kapag nakakabit na ang real probes.';
+    }else if(recState.monthsCapped){
+      notice.className='rec-notice info';notice.style.display='block';
+      notice.innerHTML='📚 <b>Pinapakita ang huling 12 buwan</b> para manatiling mabilis ang ESP32. Pumunta sa <b>Month</b> tab dropdown para tingnan ang mas lumang buwan.';
+    }else if(!hasData){
+      notice.style.display='block';
+      notice.innerHTML='ℹ️ <b>Wala pang saved record para sa petsang ito.</b> Siguraduhing naka-sync ang <b>DS3231/NTP Manila time</b> at naka-off ang Sim Mode. Awtomatiko itong maglo-log tuwing 15 min at pagkatapos ng bawat Auto pH/EC Test!';
+    }else{notice.style.display='none';}
+  }
+
+  renderRecKpis(agg,tgt);renderRecInsights(agg,tgt,hasData);drawRecChart();
+}
+
+function renderRecKpis(a,tgt){
+  document.getElementById('rkPhVal').innerText=a.phAvg!==null?a.phAvg.toFixed(2):'--';
+  document.getElementById('rkPhSub').innerText=a.phAvg!==null&&a.phMin!==null?`Min ${a.phMin.toFixed(2)} • Max ${a.phMax.toFixed(2)}`:`Target ${tgt.phMin.toFixed(1)}–${tgt.phMax.toFixed(1)}`;
+  if(a.phAvg===null)setRecBadge('rkPhBadge','NO DATA',true);else if(a.phAvg<tgt.phMin)setRecBadge('rkPhBadge','LOW',true);else if(a.phAvg>tgt.phMax)setRecBadge('rkPhBadge','HIGH',true);else setRecBadge('rkPhBadge','OPTIMAL',false);
+
+  document.getElementById('rkEcVal').innerText=a.ecAvg!==null?a.ecAvg.toFixed(2):'--';
+  document.getElementById('rkEcSub').innerText=a.ecAvg!==null&&a.ecMin!==null?`${Math.round(a.ecAvg*PPM_MULT)} PPM • ${a.ecMin.toFixed(2)}–${a.ecMax.toFixed(2)}`:`Target ${tgt.ecMin.toFixed(1)}–${tgt.ecMax.toFixed(1)}`;
+  if(a.ecAvg===null)setRecBadge('rkEcBadge','NO DATA',true);else if(a.ecAvg<tgt.ecMin)setRecBadge('rkEcBadge','LOW',true);else if(a.ecAvg>tgt.ecMax)setRecBadge('rkEcBadge','HIGH',true);else setRecBadge('rkEcBadge','OPTIMAL',false);
+
+  document.getElementById('rkTempVal').innerText=a.tAvg!==null?`${a.tAvg.toFixed(1)}°C`:'--';
+  document.getElementById('rkTempSub').innerText=a.tAvg!==null&&a.tMin!==null?`Min ${a.tMin.toFixed(1)}° • Max ${a.tMax.toFixed(1)}°`:'Ideal 18–26°C';
+  if(a.tAvg===null)setRecBadge('rkTempBadge','NO DATA',true);else if(a.tAvg>=tgt.tFanOn)setRecBadge('rkTempBadge','HOT',true);else if(a.tAvg>26.5)setRecBadge('rkTempBadge','WARM',true);else setRecBadge('rkTempBadge','GOOD',false);
+
+  document.getElementById('rkHumVal').innerText=a.hAvg!==null?`${a.hAvg.toFixed(0)}%`:'--';
+  document.getElementById('rkHumSub').innerText=a.hAvg!==null&&a.hMin!==null?`Min ${a.hMin.toFixed(0)}% • Max ${a.hMax.toFixed(0)}%`:'Ideal 50–70% RH';
+  if(a.hAvg===null)setRecBadge('rkHumBadge','NO DATA',true);else if(a.hAvg<tgt.hMistOn)setRecBadge('rkHumBadge','DRY',true);else if(a.hAvg>80)setRecBadge('rkHumBadge','HUMID',true);else setRecBadge('rkHumBadge','PERFECT',false);
+
+  document.getElementById('rsOkPct').innerText=a.okPct!==null?`${a.okPct}%`:'--%';
+  document.getElementById('rsTests').innerText=a.tests;document.getElementById('rsDEc').innerText=a.dEc;
+  document.getElementById('rsDPhU').innerText=a.dPhU;document.getElementById('rsDPhD').innerText=a.dPhD;document.getElementById('rsLowW').innerText=a.lowW;
+}
+
+function renderRecInsights(a,tgt,hasData){
+  const box=document.getElementById('recInsightList');if(!box)return;
+  if(!hasData||(a.phAvg===null&&a.ecAvg===null&&a.tAvg===null)){
+    setRecBadge('recScoreBadge','WAITING',true);
+    box.innerHTML='<div class="rec-ins">Maghintay ng ilang logged readings para makita ang automatic Lettuce Propagation recommendations.</div>';
+    return;
+  }
+  const items=[];let score=100;
+  if(a.phAvg!==null){
+    if(a.phAvg<tgt.phMin){score-=18;items.push({cls:'warn',txt:`⬆️ <b>Mababa ang Avg pH (${a.phAvg.toFixed(2)}):</b> Nasa ibaba ng target (${tgt.phMin.toFixed(1)}–${tgt.phMax.toFixed(1)}). Puwedeng magka-Calcium deficiency (tipburn) ang lettuce. I-check ang pH UP dosing o bawasan nang bahagya ang pH DOWN burst.`});}
+    else if(a.phAvg>tgt.phMax){score-=18;items.push({cls:'warn',txt:`⬇️ <b>Mataas ang Avg pH (${a.phAvg.toFixed(2)}):</b> Lampas sa target (${tgt.phMin.toFixed(1)}–${tgt.phMax.toFixed(1)}). Hirap humigop ng Iron/Micronutrients (maninilaw ang dahon). I-check ang pH DOWN tank o raw water alkalinity.`});}
+    else if(a.phAvg>6.3){score-=6;items.push({cls:'',txt:`💧 <b>pH Medyo Nasa Upper Edge (${a.phAvg.toFixed(2)}):</b> Pasok pa sa target, pero para sa pinaka-mabilis na paglaki ng lettuce seedlings, ideal i-center sa <b>5.8–6.1 pH</b>.`});}
+    if(a.phMax!==null&&a.phMin!==null&&(a.phMax-a.phMin)>0.8){score-=10;items.push({cls:'warn',txt:`〰️ <b>Malawak ang pH Swing (${a.phMin.toFixed(2)} → ${a.phMax.toFixed(2)}):</b> Babaan ng 1s ang pH UP/DOWN burst o habaan ang Mixing time para hindi mag-overshoot ang dosing.`});}
+  }
+  if(a.ecAvg!==null){
+    if(a.ecAvg<tgt.ecMin){score-=14;items.push({cls:'warn',txt:`⚡ <b>Mababa ang Avg EC (${a.ecAvg.toFixed(2)} / ${Math.round(a.ecAvg*PPM_MULT)} PPM):</b> Kung <i>seedling</i> (Day 1–14) pa lang, ok ang 0.8–1.2 EC; kung <i>grow-out lettuce</i> na, itaas ang Nut A/B dose o i-check kung ubos na ang concentrate tank.`});}
+    else if(a.ecAvg>tgt.ecMax){score-=14;items.push({cls:'warn',txt:`⚠️ <b>Mataas ang Avg EC (${a.ecAvg.toFixed(2)} / ${Math.round(a.ecAvg*PPM_MULT)} PPM):</b> Panganib sa root burn at tipburn sa mainit na panahon! Magdagdag ng malinis na tubig (top-up) para bumaba sa target.`});}
+    else if(a.ecAvg>1.55){items.push({cls:'',txt:`🌿 <b>EC Note (${a.ecAvg.toFixed(2)}):</b> Maganda para sa mature Romaine/Crisphead, pero kung bagong lipat na seedling pa lang, mas ligtas ibaba sa <b>1.0–1.2 EC</b>.`});}
+  }
+  if(a.tAvg!==null){
+    if(a.tAvg>=29.0||(a.tMax!==null&&a.tMax>=33.0)){score-=18;items.push({cls:'err',txt:`🌡️ <b>Heat Stress Risk (Avg ${a.tAvg.toFixed(1)}°C${a.tMax!==null?', Peak '+a.tMax.toFixed(1)+'°C':''}):</b> Puwedeng mag-bolting (pumait) o magka-tipburn ang lettuce. Ibaba ang <b>Fan ON Temp</b> sa 27–28°C, dagdagan ng shade net, at siguraduhing tuloy-tuloy ang circulation tuwing tanghali.`});}
+    else if(a.tAvg>27.0){score-=6;items.push({cls:'',txt:`☀️ <b>Medyo Mainit (Avg ${a.tAvg.toFixed(1)}°C):</b> Typical sa PH climate — panatilihing malakas ang exhaust fan at bahagyang ibaba ang EC (~1.2–1.3) kapag mainit ang tanghali.`});}
+  }
+  if(a.hAvg!==null){
+    if(a.hAvg<42){score-=8;items.push({cls:'warn',txt:`💨 <b>Tuyo ang Hangin (Avg ${a.hAvg.toFixed(0)}% RH):</b> Mabilis mauhaw ang dahon at tataas ang EC. Itaas ang Mist ON trigger (hal. 40–45% RH).`});}
+    else if(a.hAvg>80){score-=8;items.push({cls:'warn',txt:`🍄 <b>Masyadong Humid (Avg ${a.hAvg.toFixed(0)}% RH):</b> Iwas fungal/downy mildew at tipburn — palakasin ang exhaust airflow.`});}
+  }
+  if(a.dPhD>=6&&a.dPhD>a.dPhU*3)items.push({cls:'',txt:`🧪 <b>pH DOWN Usage (${a.dPhD}×):</b> Normal umakyat ang pH habang malakas humigop ng nitrate ang lettuce, pero i-double check ang raw water kung mataas ang alkalinity.`});
+  if(a.lowW>0){score-=15;items.push({cls:'err',txt:`🛡️ <b>Low-Water Safety Halts (${a.lowW}×):</b> May pagkakataong bumaba ang tangke — paikliin ang refill interval o magkabit ng mechanical float top-up valve.`});}
+  if(!items.length)items.push({cls:'',txt:`✅ <b>Napakagandang Stability!</b> Pasok ang average pH (${a.phAvg!==null?a.phAvg.toFixed(2):'--'}), EC (${a.ecAvg!==null?a.ecAvg.toFixed(2):'--'}), at klima sa target. I-keep ang settings na ito bilang reference recipe para sa susunod na lettuce batch!`});
+  else if(a.okPct!==null&&a.okPct>=85)items.unshift({cls:'',txt:`✅ <b>${a.okPct}% In-Target Stability:</b> Maganda ang pangkalahatang kontrol ng pH at EC sa period na ito.`});
+  score=Math.max(0,Math.min(100,score));
+  setRecBadge('recScoreBadge',score>=88?`A • ${score}%`:(score>=74?`B • ${score}%`:(score>=58?`C • ${score}%`:`D • ${score}%`)),score<74);
+  box.innerHTML=items.map(it=>`<div class="rec-ins${it.cls?' '+it.cls:''}">${it.txt}</div>`).join('');
+}
+
+function renderRecBreakdownDays(keys,dayMap){
+  const tb=document.getElementById('recBreakTbody');if(!tb)return;
+  const rows=[];
+  keys.forEach(k=>{
+    const r=dayMap[k];if(!r)return;
+    const ra=aggregateDailyList([r]),dt=new Date(parseDateKeyUTC(k)),doses=ra.dEc+ra.dPhU+ra.dPhD;
+    rows.push(`<tr class="rec-tbl-row" onclick="drillToDay('${k}')"><td><b>${fmtShortDateLabel(k)}</b><div style="font-size:.6rem;color:#94a3b8;">${REC_DAY_NAMES[dt.getUTCDay()]}</div></td><td class="tnum" style="color:#38bdf8;font-weight:800;">${ra.phAvg!==null?ra.phAvg.toFixed(2):'--'}</td><td class="tnum" style="color:#4ade80;font-weight:800;">${ra.ecAvg!==null?ra.ecAvg.toFixed(2):'--'}</td><td class="tnum" style="color:#fbbf24;">${ra.tAvg!==null?ra.tAvg.toFixed(1)+'°':'--'}</td><td class="tnum">${doses}${ra.lowW?' <span style="color:#f87171;">⚠️</span>':''}</td><td class="tnum" style="font-weight:800;color:${(ra.okPct??0)>=80?'#4ade80':'#fde68a'};">${ra.okPct!==null?ra.okPct+'%':'--'}</td></tr>`);
+  });
+  tb.innerHTML=rows.join('')||'<tr><td colspan="6" style="text-align:center;padding:16px;color:#94a3b8;">Walang daily record sa period na ito.</td></tr>';
+}
+
+function matchEvtFilter(cat,flt){
+  if(flt==='ALL')return true;const c=String(cat||'');
+  if(flt==='TEST')return c.startsWith('TEST');if(flt==='DOSE')return c.startsWith('DOSE');
+  if(flt==='CLIM')return c==='FAN'||c==='MIST';if(flt==='SAFE')return c==='LOW_WATER'||c==='VALVE'||c==='BOOT';
+  if(flt==='MAN')return c==='MANUAL'||c==='CONFIG';return true;
+}
+function renderRecEventsList(){
+  const box=document.getElementById('recEvtList'),cnt=document.getElementById('recEvtCount');if(!box)return;
+  const filtered=(recState.curEvents||[]).filter(e=>matchEvtFilter(e.cat,recState.evtFilter));
+  if(cnt)cnt.innerText=filtered.length;
+  if(!filtered.length){box.innerHTML='<div style="text-align:center;padding:18px;font-size:.75rem;color:#94a3b8;">Walang naitalang ganap para sa filter/araw na ito.</div>';return;}
+  const icons={TEST_OK:'🧪',TEST_WARN:'⚠️',DOSE_EC:'⚡',DOSE_PHU:'⬆️',DOSE_PHD:'⬇️',FAN:'🌀',MIST:'💦',LOW_WATER:'🛡️',VALVE:'🚰',MANUAL:'👆',CONFIG:'⚙️',BOOT:'🔌'};
+  box.innerHTML=filtered.map(e=>{
+    const ico=icons[e.cat]||'•',sev=(e.sev==='ok'||e.sev==='warn'||e.sev==='err')?(' '+e.sev):'',meta=[];
+    if(e.ph!==null&&e.ph!==undefined&&Number(e.ph)>0.5)meta.push(`pH ${Number(e.ph).toFixed(2)}`);
+    if(e.ec!==null&&e.ec!==undefined&&Number(e.ec)>0.02)meta.push(`EC ${Number(e.ec).toFixed(2)}`);
+    if(e.t!==null&&e.t!==undefined&&(Number(e.t)>-20&&Number(e.t)!==0))meta.push(`${Number(e.t).toFixed(1)}°C`);
+    if(e.h!==null&&e.h!==undefined&&Number(e.h)>0)meta.push(`${Number(e.h).toFixed(0)}%`);
+    return `<div class="rec-evt${sev}"><div class="rec-evt-tm tnum">${fmtManilaTimeShort(e.ts)}</div><div class="rec-evt-body"><div class="rec-evt-msg">${ico} ${escHtml(e.msg||e.cat||'Event')}</div>${meta.length?`<div class="rec-evt-meta tnum"><span>${meta.join(' • ')}</span></div>`:''}</div></div>`;
+  }).join('');
+}
+function renderRecRawTable(){
+  const tb=document.getElementById('recRawTbody'),cnt=document.getElementById('recRawCount');
+  const logs=[...(recState.curLogs||[])].reverse();
+  if(cnt)cnt.innerText=logs.length;if(!tb)return;
+  tb.innerHTML=logs.map(p=>{
+    const ph=(p.ph!==null&&p.ph!==undefined&&Number(p.ph)>0.5)?Number(p.ph).toFixed(2):'--';
+    const ec=(p.ec!==null&&p.ec!==undefined&&Number(p.ec)>0.02)?`${Number(p.ec).toFixed(2)} (${Math.round(p.ec*PPM_MULT)})`:'--';
+    return `<tr class="tnum"><td>${fmtManilaTimeShort(p.ts)}</td><td style="color:${p.src==='T'?'#4ade80':'#94a3b8'};font-weight:800;">${p.src==='T'?'TEST':'LOG'}</td><td style="color:#38bdf8;font-weight:800;">${ph}</td><td style="color:#4ade80;">${ec}</td><td style="color:#fbbf24;">${p.t!==null&&p.t!==undefined?Number(p.t).toFixed(1)+'°':'--'}</td><td style="color:#c084fc;">${p.h!==null&&p.h!==undefined?Number(p.h).toFixed(0)+'%':'--'}</td></tr>`;
+  }).join('')||'<tr><td colspan="6" style="text-align:center;padding:12px;color:#94a3b8;">No readings yet.</td></tr>';
+}
+
+function bindRecChartPointer(){
+  if(recState.chartBound)return;const cv=document.getElementById('recCanvas');if(!cv)return;
+  recState.chartBound=true;
+  const pick=cx=>{
+    const pts=recState.chartPoints;if(!pts.length)return;
+    const rect=cv.getBoundingClientRect(),padL=34,padR=34,pW=Math.max(10,rect.width-padL-padR);
+    const rel=Math.max(0,Math.min(1,(cx-rect.left-padL)/pW));
+    const idx=pts.length===1?0:Math.round(rel*(pts.length-1));
+    if(idx!==recState.hoverIdx){recState.hoverIdx=idx;drawRecChart();}
+  };
+  cv.addEventListener('pointermove',e=>{if(e.pointerType!=='touch'||e.buttons)pick(e.clientX);});
+  cv.addEventListener('pointerdown',e=>pick(e.clientX));
+  window.addEventListener('resize',()=>{if(activeTab==='records')drawRecChart();});
+}
+
+function drawRecChart(){
+  const cv=document.getElementById('recCanvas');if(!cv)return;
+  const rect=cv.getBoundingClientRect();if(rect.width<20||rect.height<20)return;
+  const dpr=Math.min(window.devicePixelRatio||1,2);
+  cv.width=Math.round(rect.width*dpr);cv.height=Math.round(rect.height*dpr);
+  const ctx=cv.getContext('2d');ctx.scale(dpr,dpr);
+  const W=rect.width,H=rect.height;ctx.clearRect(0,0,W,H);
+  const pts=recState.chartPoints||[],tip=document.getElementById('recChartTip'),isWater=recState.metric==='water',tgt=getRecTargets();
+  const kA=isWater?'ph':'t',kB=isWater?'ec':'h',colA=isWater?'#38bdf8':'#f59e0b',colB=isWater?'#4ade80':'#a855f7';
+  const valsA=pts.map(p=>p[kA]).filter(v=>v!==null&&v!==undefined&&isFinite(v));
+  const valsB=pts.map(p=>p[kB]).filter(v=>v!==null&&v!==undefined&&isFinite(v));
+  if(!pts.length||(!valsA.length&&!valsB.length)){
+    ctx.fillStyle='#64748b';ctx.font='700 12px sans-serif';ctx.textAlign='center';
+    ctx.fillText(recState.lastSource==='offline'?'Graph requires WiFi / Cloud sync':'Walang graph data para sa napiling period',W/2,H/2);
+    if(tip)tip.innerText=recState.lastSource==='offline'?'Today average & recent events ay makikita sa taas/ibaba kahit offline.':'Pumili ng ibang petsa/buwan o i-tap ang 🔄 Sync.';
+    return;
+  }
+  const padL=34,padR=34,padT=16,padB=26,pW=W-padL-padR,pH=H-padT-padB;
+  const minA=isWater?Math.min(4.8,tgt.phMin-0.5,...(valsA.length?valsA:[5.5])):Math.min(18,...(valsA.length?valsA:[22]))-1;
+  const maxA=isWater?Math.max(7.2,tgt.phMax+0.5,...(valsA.length?valsA:[6.5])):Math.max(34,...(valsA.length?valsA:[30]))+1;
+  const minB=isWater?Math.max(0,Math.min(0.4,tgt.ecMin-0.4,...(valsB.length?valsB:[1.0]))):20;
+  const maxB=isWater?Math.max(2.2,tgt.ecMax+0.4,...(valsB.length?valsB:[1.6])):100;
+  const xOf=i=>padL+(pts.length===1?pW/2:(i/(pts.length-1))*pW);
+  const yOfA=v=>padT+pH-((v-minA)/Math.max(0.01,maxA-minA))*pH;
+  const yOfB=v=>padT+pH-((v-minB)/Math.max(0.01,maxB-minB))*pH;
+
+  const by1=Math.max(padT,yOfA(isWater?tgt.phMax:26)),by2=Math.min(padT+pH,yOfA(isWater?tgt.phMin:18));
+  if(by2>by1){
+    ctx.fillStyle=isWater?'rgba(56,189,248,0.10)':'rgba(74,222,128,0.09)';ctx.fillRect(padL,by1,pW,by2-by1);
+    ctx.strokeStyle=isWater?'rgba(56,189,248,0.28)':'rgba(74,222,128,0.28)';ctx.setLineDash([4,3]);ctx.lineWidth=1;
+    ctx.beginPath();ctx.moveTo(padL,by1);ctx.lineTo(padL+pW,by1);ctx.moveTo(padL,by2);ctx.lineTo(padL+pW,by2);ctx.stroke();ctx.setLineDash([]);
+  }
+  ctx.font='700 9px sans-serif';
+  for(let s=0;s<=4;s++){
+    const f=s/4,y=padT+f*pH;
+    ctx.strokeStyle='rgba(148,163,184,0.12)';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(padL,y);ctx.lineTo(padL+pW,y);ctx.stroke();
+    ctx.fillStyle=colA;ctx.textAlign='right';ctx.fillText(isWater?(maxA-f*(maxA-minA)).toFixed(1):Math.round(maxA-f*(maxA-minA))+'°',padL-4,y+3);
+    ctx.fillStyle=colB;ctx.textAlign='left';ctx.fillText(isWater?(maxB-f*(maxB-minB)).toFixed(1):Math.round(maxB-f*(maxB-minB))+'%',padL+pW+4,y+3);
+  }
+  const drawSeries=(key,yFn,color)=>{
+    ctx.strokeStyle=color;ctx.lineWidth=2.2;ctx.lineJoin='round';ctx.lineCap='round';ctx.beginPath();let pen=false;
+    pts.forEach((p,i)=>{const v=p[key];if(v===null||v===undefined||!isFinite(v)){pen=false;return;}const x=xOf(i),y=yFn(v);if(!pen){ctx.moveTo(x,y);pen=true;}else ctx.lineTo(x,y);});
+    ctx.stroke();
+    if(pts.length<=35){ctx.fillStyle=color;pts.forEach((p,i)=>{const v=p[key];if(v===null||v===undefined||!isFinite(v))return;ctx.beginPath();ctx.arc(xOf(i),yFn(v),2.5,0,Math.PI*2);ctx.fill();});}
+  };
+  drawSeries(kA,yOfA,colA);drawSeries(kB,yOfB,colB);
+
+  ctx.fillStyle='#94a3b8';ctx.font='700 9px sans-serif';ctx.textAlign='center';
+  const step=Math.max(1,Math.ceil((pts.length-1)/5));let lastLblX=-999;
+  for(let i=0;i<pts.length;i+=step){const lx=xOf(i);if(lx-lastLblX>=48){ctx.fillText(pts[i].xLbl,lx,H-8);lastLblX=lx;}}
+  if(pts.length>1){const endX=xOf(pts.length-1);if(endX-lastLblX>=52)ctx.fillText(pts[pts.length-1].xLbl,endX,H-8);}
+
+  let defHi=pts.length-1;for(let i=pts.length-1;i>=0;i--){if(pts[i].ph!==null||pts[i].ec!==null||pts[i].t!==null||pts[i].h!==null){defHi=i;break;}}
+  const hi=(recState.hoverIdx>=0&&recState.hoverIdx<pts.length)?recState.hoverIdx:defHi,hp=pts[hi];
+  if(hp){
+    if(recState.hoverIdx>=0){
+      const hx=xOf(hi);ctx.strokeStyle='rgba(226,232,240,0.45)';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(hx,padT);ctx.lineTo(hx,padT+pH);ctx.stroke();
+      if(hp[kA]!==null){ctx.fillStyle=colA;ctx.beginPath();ctx.arc(hx,yOfA(hp[kA]),4.5,0,Math.PI*2);ctx.fill();ctx.strokeStyle='#fff';ctx.lineWidth=1.5;ctx.stroke();}
+      if(hp[kB]!==null){ctx.fillStyle=colB;ctx.beginPath();ctx.arc(hx,yOfB(hp[kB]),4.5,0,Math.PI*2);ctx.fill();ctx.strokeStyle='#fff';ctx.lineWidth=1.5;ctx.stroke();}
+    }
+    if(tip){
+      const phS=hp.ph!==null?`pH ${hp.ph.toFixed(2)}`:'pH --',ecS=hp.ec!==null?`EC ${hp.ec.toFixed(2)} (${Math.round(hp.ec*PPM_MULT)})`:'EC --';
+      const tS=hp.t!==null?`${hp.t.toFixed(1)}°C`:'--°C',hS=hp.h!==null?`${hp.h.toFixed(0)}%`:'--%';
+      tip.innerText=`${recState.hoverIdx>=0?'📍 ':'Latest: '}${hp.tipTitle} — ${isWater?(phS+' • '+ecS):(tS+' • '+hS)} • ${hp.extra}`;
+    }
+  }
+}
+
+function buildRecCsvText(){
+  const esc=v=>{const s=String(v??'');return /[",\n\r]/.test(s)?('"'+s.replace(/"/g,'""')+'"'):s;};
+  const lines=[recState.lastExportHeaders.map(esc).join(',')];
+  recState.lastExportRows.forEach(r=>lines.push(r.map(esc).join(',')));
+  return lines.join('\r\n');
+}
+function copyRecCsvFallback(){
+  const ta=document.getElementById('recCsvText');if(!ta||!ta.value)return;
+  if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(ta.value).then(()=>showToast('📋 CSV copied to clipboard!')).catch(()=>{ta.select();document.execCommand('copy');showToast('📋 CSV copied!');});}
+  else{ta.select();try{document.execCommand('copy');showToast('📋 CSV copied!');}catch(_){showToast('⚠️ Select all text above & copy','warn');}}
+}
+function exportRecordsCsv(){
+  if(!recState.lastExportRows||!recState.lastExportRows.length){showToast('⚠️ Walang records na mae-export.','warn');return;}
+  const csv=buildRecCsvText();
+  try{
+    const blob=new Blob(['\uFEFF'+csv],{type:'text/csv;charset=utf-8;'}),url=URL.createObjectURL(blob),a=document.createElement('a');
+    a.href=url;a.download=recState.lastExportName||'SmartHydro_Records.csv';
+    document.body.appendChild(a);a.click();setTimeout(()=>{a.remove();URL.revokeObjectURL(url);},1000);
+  }catch(_){}
+  const isWv=/\bwv\b|CaptivePortal/i.test(navigator.userAgent||'');
+  if(isWv){
+    const box=document.getElementById('recCsvBox'),ta=document.getElementById('recCsvText'),hint=document.getElementById('recCsvHint');
+    const tgt=getRecTargets(),lanNote=tgt.staIP?` o buksan ang http://${tgt.staIP}/ sa Chrome`:' o buksan sa Chrome';
+    if(ta)ta.value=csv;if(hint)hint.innerText=`📋 Captive Portal? I-copy below${lanNote}`;if(box)box.style.display='block';
+    showToast('📋 CSV ready — copy below kung hindi nag-download','warn');
+  }else{
+    showToast(`📥 Exported ${recState.lastExportName} (${recState.lastExportRows.length} rows)`);
+  }
 }
 
 fetchStatus();
@@ -5866,7 +7175,13 @@ void setupRoutes() {
   server.on("/api/sim", HTTP_GET, []() {
     if (!requireAuth()) return;
     if (!isLicensed) { server.send(403, "text/plain", "LICENSE_REQUIRED"); return; }
-    SIMULATE_SENSORS = (server.arg("en") == "1");
+    bool newSim = (server.arg("en") == "1");
+    if (newSim != SIMULATE_SENSORS) {
+      SIMULATE_SENSORS = newSim;
+      clearSimSensorState();
+    } else {
+      pendingCloudTestLog = false;
+    }
     saveSettings();
     readAllSensors(true);
     setAlertTextSafe(SIMULATE_SENSORS ? "Test Simulation Mode ENABLED." : "Real Hardware Sensor Mode ENABLED.");
@@ -5901,7 +7216,7 @@ void setupRoutes() {
     }
     bool apChanged = false;
     if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(150)) == pdTRUE) {
-      if (server.arg("devId").length() >= 3) deviceId = sanitizeDeviceId(server.arg("devId"));
+      if (server.arg("devId").length() >= 3) { String _sd = sanitizeDeviceId(server.arg("devId")); if (_sd != deviceId) { deviceId = _sd; invalidateHistProxyCacheLocked(); } }
       if (server.arg("u").length() > 0) webUser = server.arg("u");
       if (server.arg("p").length() > 0) webPass = server.arg("p");
       if (server.arg("as").length() > 0 && server.arg("as") != apSSID) { apSSID = server.arg("as"); apChanged = true; }
@@ -6110,7 +7425,7 @@ void setupRoutes() {
     bool clockOk = (nowSec >= 1700000000);
     String phTimeStr = getManilaTimeStr(true);
 
-    String json; json.reserve(3600);
+    String json; json.reserve(3800);
     json = "{\"deviceId\":\"" + escapeJson(devCopy) + "\",";
     json += "\"licensed\":" + String(isLicensed ? "true" : "false") + ",\"hwId\":\"" + getHardwareUid() + "\",";
     json += "\"ph\":" + fmtJsonFloat(currentPH, 2) + ",\"ec\":" + fmtJsonFloat(currentEC, 2) + ",\"temp\":" + fmtJsonFloat(currentTemp, 1) + ",\"hum\":" + fmtJsonFloat(currentHum, 1) + ",\"aqi\":" + String(currentAQI) + ",";
@@ -6165,6 +7480,116 @@ void setupRoutes() {
     }
     j += "]}";
     server.send(200, "application/json", j);
+  });
+
+  // Safe non-blocking async Firebase RTDB history proxy (Core 1 returns 202, Core 0 fetches & caches <=48KB)
+  server.on("/api/history", HTTP_GET, []() {
+    if (!requireAuth()) return;
+    if (!isLicensed) { server.send(403, "application/json", "{\"ok\":false,\"err\":\"LICENSE_REQUIRED\"}"); return; }
+    if (otaInProgress || voiceUploading) { server.send(503, "application/json", "{\"ok\":false,\"err\":\"BUSY\"}"); return; }
+
+    String typ = server.arg("type");
+    String key = server.arg("key");
+    bool force = (server.arg("force") == "1");
+    String relPath = "";
+    if (typ == "months") {
+      relPath = "/history/months.json";
+      key = "";
+    } else if (typ == "daily") {
+      if (!isValidMonthKey(key.c_str())) { server.send(400, "application/json", "{\"ok\":false,\"err\":\"BAD_MONTH\"}"); return; }
+      relPath = "/history/daily/" + key + ".json";
+    } else if (typ == "logs") {
+      if (!isValidDateKey(key.c_str())) { server.send(400, "application/json", "{\"ok\":false,\"err\":\"BAD_DATE\"}"); return; }
+      relPath = "/history/logs/" + key + ".json";
+    } else if (typ == "events") {
+      if (!isValidDateKey(key.c_str())) { server.send(400, "application/json", "{\"ok\":false,\"err\":\"BAD_DATE\"}"); return; }
+      relPath = "/history/events/" + key + ".json";
+    } else {
+      server.send(400, "application/json", "{\"ok\":false,\"err\":\"BAD_TYPE\"}");
+      return;
+    }
+
+    String fbCopy = "", devCopy = "";
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+      fbCopy = FIREBASE_URL;
+      devCopy = deviceId;
+      xSemaphoreGive(stateMutex);
+    }
+    fbCopy.trim();
+    if (fbCopy.length() <= 12 || devCopy.length() < 3 || (!fbCopy.startsWith("http://") && !fbCopy.startsWith("https://"))) {
+      server.send(200, "application/json", "{\"ok\":false,\"offline\":true,\"noFb\":true,\"data\":null}");
+      return;
+    }
+    if (!hasValidWifiSta()) {
+      server.send(200, "application/json", "{\"ok\":false,\"offline\":true,\"data\":null}");
+      return;
+    }
+
+    String reqKey = devCopy + "|" + typ + "|" + key;
+    time_t nowSec = 0; time(&nowSec);
+    char curMo[10] = "", curDy[12] = "";
+    if (nowSec >= 1700000000) formatManilaDateKeys((unsigned long)nowSec, curMo, sizeof(curMo), curDy, sizeof(curDy));
+    bool isCurrent = (typ == "months") || (typ == "daily" && curMo[0] && key == curMo) || ((typ == "logs" || typ == "events") && curDy[0] && key == curDy);
+    unsigned long okTtlMs = isCurrent ? 60000UL : 600000UL;
+    unsigned long nowMs = millis();
+
+    bool hitOk = false, hitErr = false, queued = false, busyOther = false, lowHeap = false;
+    String bodyCopy = "", respErr = "";
+    int respHttp = 0;
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(60)) == pdTRUE) {
+      if (!force && histCacheValid && histCacheKey == reqKey) {
+        unsigned long age = nowMs - histCacheMs;
+        if (histCacheErr.length() == 0 && age < okTtlMs && histCacheJson.length() > 0) {
+          if (ESP.getFreeHeap() >= histCacheJson.length() + 28672UL) {
+            bodyCopy = histCacheJson;
+            hitOk = true;
+          } else {
+            lowHeap = true;
+          }
+        } else if (histCacheErr.length() > 0 && age < 3000UL) {
+          hitErr = true;
+          respErr = histCacheErr;
+          respHttp = histCacheHttp;
+        }
+      }
+      if (!hitOk && !hitErr && !lowHeap) {
+        if (histReqPending && (nowMs - histReqSetMs > 12000UL)) histReqPending = false;
+        if (!histReqPending || histReqKey == reqKey) {
+          if (force && histCacheKey == reqKey) invalidateHistProxyCacheLocked();
+          histReqKey = reqKey;
+          histReqRelPath = relPath;
+          histReqSetMs = nowMs;
+          histReqPending = true;
+          queued = true;
+        } else {
+          busyOther = true;
+        }
+      }
+      xSemaphoreGive(stateMutex);
+    } else {
+      server.send(202, "application/json", "{\"pending\":true,\"busy\":true}");
+      return;
+    }
+
+    if (hitOk) {
+      const char* hdr = "{\"ok\":true,\"data\":";
+      server.setContentLength(strlen(hdr) + bodyCopy.length() + 1);
+      server.send(200, "application/json", "");
+      server.sendContent(hdr);
+      server.sendContent(bodyCopy);
+      server.sendContent("}");
+      return;
+    }
+    if (lowHeap) {
+      server.send(200, "application/json", "{\"ok\":false,\"err\":\"LOW_HEAP\",\"data\":null}");
+      return;
+    }
+    if (hitErr) {
+      server.send(200, "application/json", "{\"ok\":false,\"err\":\"" + escapeJson(respErr) + "\",\"http\":" + String(respHttp) + ",\"data\":null}");
+      return;
+    }
+    if (queued && cloudTaskHandle != NULL) xTaskNotifyGive(cloudTaskHandle);
+    server.send(202, "application/json", busyOther ? "{\"pending\":true,\"busy\":true}" : "{\"pending\":true}");
   });
 
   server.on("/api/submode", HTTP_GET, []() {
@@ -6322,20 +7747,22 @@ void setupRoutes() {
         }
       }
       if (server.hasArg("fbUrl")) {
-        FIREBASE_URL = server.arg("fbUrl"); FIREBASE_URL.trim();
-        while (FIREBASE_URL.endsWith("/")) FIREBASE_URL.remove(FIREBASE_URL.length() - 1);
+        String newUrl = server.arg("fbUrl"); newUrl.trim();
+        while (newUrl.endsWith("/")) newUrl.remove(newUrl.length() - 1);
+        if (newUrl != FIREBASE_URL) { FIREBASE_URL = newUrl; fbTokenResetReq = true; invalidateHistProxyCacheLocked(); }
       }
       if (server.hasArg("fbApiKey")) {
         String newKey = server.arg("fbApiKey"); newKey.trim();
-        if (newKey != FB_API_KEY) { FB_API_KEY = newKey; fbTokenResetReq = true; }
+        if (newKey != FB_API_KEY) { FB_API_KEY = newKey; fbTokenResetReq = true; invalidateHistProxyCacheLocked(); }
       }
       if (server.hasArg("fbEmail")) {
         String newMail = server.arg("fbEmail"); newMail.trim();
-        if (newMail != FB_EMAIL) { FB_EMAIL = newMail; fbTokenResetReq = true; }
+        if (newMail != FB_EMAIL) { FB_EMAIL = newMail; fbTokenResetReq = true; invalidateHistProxyCacheLocked(); }
       }
       if (server.hasArg("fbPass") && server.arg("fbPass").length() > 0) {
         FB_PASSWORD = server.arg("fbPass");
         fbTokenResetReq = true;
+        invalidateHistProxyCacheLocked();
       }
       xSemaphoreGive(stateMutex);
     }
@@ -6517,10 +7944,10 @@ void setupRoutes() {
     server.sendHeader("Connection", "close");
     server.send(200, "text/html",
       "<!DOCTYPE html><html><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
-      "<title>SmartHydro Pro v11.1 S3 OTA</title></head>"
+      "<title>SmartHydro Pro v11.3 S3 OTA</title></head>"
       "<body style='font-family:Inter,sans-serif;text-align:center;padding:32px 16px;background:#020c06;color:#f8fafc;'>"
       "<div style='max-width:400px;margin:0 auto;padding:24px;border-radius:20px;background:#071f12;border:1.5px solid #10b981;'>"
-      "<h2 style='margin-bottom:6px;color:#4ade80;'>SmartHydro Pro v11.1 S3 OTA</h2>"
+      "<h2 style='margin-bottom:6px;color:#4ade80;'>SmartHydro Pro v11.3 S3 OTA</h2>"
       "<p style='font-size:0.78rem;color:#fde68a;background:rgba(245,158,11,0.15);border:1px solid rgba(251,191,36,0.4);padding:8px 10px;border-radius:10px;margin-bottom:16px;'>"
       "⚠️ Tip: Buksan mula sa Dashboard Settings sa <b>Google Chrome</b> para gumana ang file picker.</p>"
       "<input type='file' id='binFile' accept='.bin' style='display:none' onchange='filePicked()'>"
@@ -6614,7 +8041,7 @@ void setupRoutes() {
 void setup() {
   Serial.begin(115200);
   delay(400);
-  Serial.println("\n[BOOT] Starting SmartHydro Pro v11.1 S3 (Editable Fan Temp + Dry Mist + Gauges)...");
+  Serial.println("\n[BOOT] Starting SmartHydro Pro v11.3.1 S3 (Cloud + Local Records + Hardened RTC)...");
 
   stateMutex = xSemaphoreCreateMutex();
   tgMutex    = xSemaphoreCreateMutex();
@@ -6711,7 +8138,7 @@ void setup() {
 
   lcdInit();
   if (lcdConnected) {
-    lcdPrintLine(0, "SmartHydro v11.1 S3 ");
+    lcdPrintLine(0, "SmartHydro v11.3 S3 ");
     lcdPrintLine(1, "ID: " + deviceId);
     lcdPrintLine(2, hasValidWifiSta() ? ("W:" + WiFi.localIP().toString()) : ("AP:" + apSSID));
     lcdPrintLine(3, "IP: 192.168.4.1     ");
@@ -6757,7 +8184,7 @@ void setup() {
   Serial.printf("[LICENSE] HW ID: %s | Status: %s\n",
                 getHardwareUid().c_str(), isLicensed ? "ACTIVATED" : "LOCKED");
 
-  xTaskCreatePinnedToCore(cloudTaskLoop, "CloudTask", 12288, NULL, 1, NULL, 0);
+  xTaskCreatePinnedToCore(cloudTaskLoop, "CloudTask", 16384, NULL, 1, &cloudTaskHandle, 0);
   xTaskCreatePinnedToCore(voiceTaskLoop, "VoiceTask", 8192,  NULL, 1, NULL, 0);
 
   if (isLicensed) {
@@ -6814,6 +8241,7 @@ void loop() {
       if (lowHeapStrikes >= 3 && !isDoserLocked() && !valveSessionActive && !otaInProgress && !voiceUploading) {
         Serial.println("[SYS] Sustained low heap guard triggered while idle — rebooting cleanly...");
         stopAllPumps(false);
+        if (pendingSaveRollup || cloudDailyDirty) saveDailyRollup();
         delay(200);
         ESP.restart();
       }
