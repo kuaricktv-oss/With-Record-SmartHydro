@@ -1,0 +1,267 @@
+name: Build SmartHydro S3 Firmware (.bin)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      cdc_on_boot:
+        description: "USB CDC On Boot (default = UART/COM port, cdc = Native USB port)"
+        required: false
+        default: "default"
+        type: choice
+        options:
+          - default
+          - cdc
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    env:
+      ESP32_CORE_VERSION: "3.3.13"
+      AUDIO_LIB_TAG: "3.4.4"
+      SKETCH_NAME: "SmartHydro_v11_1_S3_DS3231_RTC"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Arduino CLI
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Cache ESP32 Core & Libraries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.arduino15
+            ~/Arduino/libraries
+          key: ${{ runner.os }}-esp32-${{ env.ESP32_CORE_VERSION }}-audio-${{ env.AUDIO_LIB_TAG }}-v1
+          restore-keys: |
+            ${{ runner.os }}-esp32-${{ env.ESP32_CORE_VERSION }}-
+
+      - name: Install ESP32 Core (3.3.13) & ESP32-audioI2S (3.4.4)
+        run: |
+          set -euo pipefail
+          arduino-cli config init --overwrite
+          arduino-cli config set directories.user "$HOME/Arduino"
+          arduino-cli config add board_manager.additional_urls \
+            https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+
+          if ! arduino-cli core list | grep -Eq "^esp32:esp32[[:space:]]+${ESP32_CORE_VERSION}([[:space:]]|$)"; then
+            arduino-cli core install "esp32:esp32@${ESP32_CORE_VERSION}"
+          fi
+
+          mkdir -p "$HOME/Arduino/libraries"
+          if [ ! -f "$HOME/Arduino/libraries/ESP32-audioI2S/src/Audio.h" ]; then
+            rm -rf "$HOME/Arduino/libraries/ESP32-audioI2S"
+            git clone --depth 1 --branch "${AUDIO_LIB_TAG}" \
+              https://github.com/schreibfaul1/ESP32-audioI2S.git \
+              "$HOME/Arduino/libraries/ESP32-audioI2S"
+          fi
+
+      - name: Prepare Sketch Folder & 16MB LittleFS+OTA Partition Table
+        run: |
+          set -euo pipefail
+
+          # Auto-detect the .ino file anywhere in the repo (even if uploaded directly to repo root)
+          INO_FILE=""
+          if [ -f "${SKETCH_NAME}.ino" ]; then
+            INO_FILE="${SKETCH_NAME}.ino"
+          else
+            INO_FILE=$(find . -maxdepth 3 -type f -name "*.ino" \
+              -not -path "./.git/*" \
+              -not -path "./sketch_build/*" \
+              -not -path "./build/*" \
+              | sort | head -n 1 || true)
+          fi
+
+          if [ -z "$INO_FILE" ]; then
+            echo "::error::Walang nahanap na .ino file sa repository! I-upload muna ang SmartHydro_v11_1_S3_DS3231_RTC.ino."
+            exit 1
+          fi
+
+          echo "Found sketch: $INO_FILE"
+          STAGE_DIR="./sketch_build/${SKETCH_NAME}"
+          rm -rf ./sketch_build ./build ./release_bins
+          mkdir -p "$STAGE_DIR" ./build ./release_bins/separate_parts
+
+          # Copy .ino into a folder matching its exact name (required by arduino-cli)
+          cp "$INO_FILE" "${STAGE_DIR}/${SKETCH_NAME}.ino"
+
+          # Copy any accompanying .h/.hpp/.cpp/.c files from the same directory if present
+          INO_DIR=$(dirname "$INO_FILE")
+          find "$INO_DIR" -maxdepth 1 -type f \( -name "*.h" -o -name "*.hpp" -o -name "*.cpp" -o -name "*.c" \) \
+            -exec cp {} "$STAGE_DIR/" \;
+
+          # Use custom partitions.csv if provided in repo; otherwise generate verified 16MB Dual-OTA + LittleFS layout
+          if [ -f "${INO_DIR}/partitions.csv" ]; then
+            cp "${INO_DIR}/partitions.csv" "${STAGE_DIR}/partitions.csv"
+            echo "Using custom partitions.csv from ${INO_DIR}/partitions.csv"
+          elif [ -f "./partitions.csv" ]; then
+            cp "./partitions.csv" "${STAGE_DIR}/partitions.csv"
+            echo "Using custom partitions.csv from repo root"
+          else
+            cat << 'EOF' > "${STAGE_DIR}/partitions.csv"
+          # Name,   Type, SubType, Offset,   Size,     Flags
+          nvs,      data, nvs,     0x9000,   0x5000,
+          otadata,  data, ota,     0xe000,   0x2000,
+          app0,     app,  ota_0,   0x10000,  0x400000,
+          app1,     app,  ota_1,   0x410000, 0x400000,
+          spiffs,   data, spiffs,  0x810000, 0x7E0000,
+          coredump, data, coredump,0xFF0000, 0x10000,
+          EOF
+            echo "Generated 16MB Dual-OTA (4MB x2) + LittleFS (7.875MB) partitions.csv"
+          fi
+
+          cp "${STAGE_DIR}/partitions.csv" ./release_bins/separate_parts/partitions.csv
+
+      - name: Compile Firmware for ESP32-S3-N16R8
+        env:
+          CDC_MODE: ${{ inputs.cdc_on_boot || 'default' }}
+        run: |
+          set -euo pipefail
+          FQBN="esp32:esp32:esp32s3:FlashSize=16M,FlashMode=qio,PSRAM=opi,PartitionScheme=custom,CDCOnBoot=${CDC_MODE}"
+          echo "Compiling with FQBN: $FQBN"
+
+          arduino-cli compile \
+            --fqbn "$FQBN" \
+            --warnings default \
+            --output-dir ./build \
+            "./sketch_build/${SKETCH_NAME}"
+
+      - name: Build Compact Merged .bin (0x0) & OTA .bin (0x10000)
+        run: |
+          set -euo pipefail
+
+          BOOT_BIN="./build/${SKETCH_NAME}.ino.bootloader.bin"
+          PART_BIN="./build/${SKETCH_NAME}.ino.partitions.bin"
+          APP_BIN="./build/${SKETCH_NAME}.ino.bin"
+          BOOT_APP0="./build/boot_app0.bin"
+
+          if [ ! -f "$BOOT_APP0" ]; then
+            BOOT_APP0=$(find "$HOME/.arduino15/packages/esp32" -type f -name "boot_app0.bin" 2>/dev/null | head -n 1 || true)
+          fi
+
+          for f in "$BOOT_BIN" "$PART_BIN" "$BOOT_APP0" "$APP_BIN"; do
+            if [ ! -f "$f" ]; then
+              echo "::error::Missing build output: $f"
+              ls -la ./build
+              exit 1
+            fi
+          done
+
+          # Locate esptool bundled with ESP32 Arduino Core (fallback to pip esptool if needed)
+          ESPTOOL=$(find "$HOME/.arduino15/packages/esp32" -type f \( -name "esptool" -o -name "esptool.py" \) -perm -u+x 2>/dev/null | head -n 1 || true)
+          if [ -z "$ESPTOOL" ]; then
+            ESPTOOL=$(find "$HOME/.arduino15/packages/esp32" -type f -name "esptool.py" 2>/dev/null | head -n 1 || true)
+          fi
+
+          if [ -n "$ESPTOOL" ]; then
+            echo "Using bundled esptool: $ESPTOOL"
+            if [[ "$ESPTOOL" == *.py ]]; then
+              CMD=(python3 "$ESPTOOL")
+            else
+              CMD=("$ESPTOOL")
+            fi
+          else
+            echo "Installing esptool via pip..."
+            python3 -m pip install --quiet esptool
+            CMD=(python3 -m esptool)
+          fi
+
+          MERGED_OUT="./release_bins/SmartHydro_S3_N16R8_MERGED_0x0.bin"
+          OTA_OUT="./release_bins/SmartHydro_S3_N16R8_OTA_APP_0x10000.bin"
+
+          # Create compact (unpadded) all-in-one merged .bin (~1.8MB) for fast esp32_flash flashing at 0x0
+          if ! "${CMD[@]}" --chip esp32s3 merge-bin \
+            -o "$MERGED_OUT" \
+            --flash-mode keep --flash-freq keep --flash-size keep \
+            0x0 "$BOOT_BIN" \
+            0x8000 "$PART_BIN" \
+            0xe000 "$BOOT_APP0" \
+            0x10000 "$APP_BIN"; then
+            "${CMD[@]}" --chip esp32s3 merge_bin \
+              -o "$MERGED_OUT" \
+              --flash_mode keep --flash_freq keep --flash_size keep \
+              0x0 "$BOOT_BIN" \
+              0x8000 "$PART_BIN" \
+              0xe000 "$BOOT_APP0" \
+              0x10000 "$APP_BIN"
+          fi
+
+          cp "$APP_BIN" "$OTA_OUT"
+          cp "$BOOT_BIN" "./release_bins/separate_parts/0x0000_bootloader.bin"
+          cp "$PART_BIN" "./release_bins/separate_parts/0x8000_partitions.bin"
+          cp "$BOOT_APP0" "./release_bins/separate_parts/0xe000_boot_app0.bin"
+          cp "$APP_BIN" "./release_bins/separate_parts/0x10000_firmware.bin"
+
+          # Sanity-check ESP32-S3 image magic byte (0xE9) & 4MB OTA slot limit
+          python3 - << 'PY'
+          import os, sys
+
+          merged = "./release_bins/SmartHydro_S3_N16R8_MERGED_0x0.bin"
+          ota = "./release_bins/SmartHydro_S3_N16R8_OTA_APP_0x10000.bin"
+
+          for path in (merged, ota):
+              with open(path, "rb") as f:
+                  magic = f.read(1)
+              if magic != b"\xe9":
+                  print(f"ERROR: {path} invalid ESP32 magic byte: {magic!r}")
+                  sys.exit(1)
+
+          app_size = os.path.getsize(ota)
+          merged_size = os.path.getsize(merged)
+          max_slot = 0x400000  # 4 MB OTA partition
+          if app_size >= max_slot:
+              print(f"ERROR: App binary ({app_size} B) exceeds 4MB OTA slot ({max_slot} B)!")
+              sys.exit(1)
+
+          print(f"OK! MERGED (0x0):     {merged_size:,} bytes ({merged_size/1024/1024:.2f} MB)")
+          print(f"OK! OTA APP (0x10000): {app_size:,} bytes ({app_size/1024/1024:.2f} MB / 4.00 MB max)")
+          PY
+
+          cat << 'EOF' > ./release_bins/README_FLASH_GUIDE.txt
+          SmartHydro PRO v11.1 S3 (ESP32-S3-N16R8) - Flashing Guide
+          ==========================================================
+
+          1) FIRST-TIME FLASH gamit ang esp32_flash app (USB-OTG / PC):
+             - File:    SmartHydro_S3_N16R8_MERGED_0x0.bin
+             - Address: 0x0   (IMPORTANT: 0x0 para sa ESP32-S3, HUWAG 0x1000!)
+             - Chip:    ESP32-S3
+             - Baud:    460800 (o 115200 kung nag-e-error sa OTG cable)
+
+          2) FUTURE UPDATES gamit ang Web Dashboard OTA (hindi mabubura settings/MP3s):
+             - File:    SmartHydro_S3_N16R8_OTA_APP_0x10000.bin
+             - I-upload sa SmartHydro Web Dashboard -> Firmware OTA Update
+             - (O manual flash sa esp32_flash app gamit address 0x10000)
+
+          3) MANUAL 4-FILE FLASH (nasa separate_parts/ folder):
+             - 0x0000_bootloader.bin -> 0x0
+             - 0x8000_partitions.bin -> 0x8000
+             - 0xe000_boot_app0.bin  -> 0xe000
+             - 0x10000_firmware.bin  -> 0x10000
+
+          Built-in Board Settings:
+          - ESP32-S3-N16R8 (16MB QIO 80MHz Flash + 8MB OPI PSRAM)
+          - Partitions: 4MB app0 (OTA) + 4MB app1 (OTA) + 7.875MB LittleFS (/voice/*.mp3)
+          EOF
+
+          {
+            echo "### SmartHydro PRO v11.1 S3 — Build Complete"
+            echo ""
+            echo "| File | Flash Address | Gamit |"
+            echo "|------|---------------|-------|"
+            echo "| \`SmartHydro_S3_N16R8_MERGED_0x0.bin\` | **\`0x0\`** | **esp32_flash app** (1-file all-in-one, first-time flash) |"
+            echo "| \`SmartHydro_S3_N16R8_OTA_APP_0x10000.bin\` | **\`0x10000\`** / Web OTA | **Web Dashboard OTA** (keeps Wi-Fi, calibration & MP3s) |"
+            echo ""
+            ls -lh ./release_bins/*.bin
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Ready-to-Flash .bin Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmartHydro-v11.1-S3-N16R8-BIN
+          path: ./release_bins/
+          retention-days: 90
