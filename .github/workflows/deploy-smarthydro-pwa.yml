@@ -162,7 +162,7 @@ jobs:
             './icons/apple-touch-icon.png'
           ].filter(Boolean);
 
-          // Hard-block any Service Worker notification display (zero Android pop-up notifications)
+          // Hard-block any Service Worker notification display (zero Android pop-up notificationss)
           try {
             if (self.registration && typeof self.registration.showNotification === 'function') {
               self.registration.showNotification = () => Promise.resolve();
